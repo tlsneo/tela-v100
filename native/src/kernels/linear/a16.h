@@ -25,6 +25,7 @@ struct PreparedWeight {
   const int* exponents = nullptr;
   const float* scale = nullptr;
   const __nv_bfloat16* bias = nullptr;
+  const __nv_bfloat16* smooth = nullptr;
   int rows = 0, cols = 0;
   Rotation rotation = Rotation::none;
   Encoding encoding = Encoding::bf16;
@@ -41,6 +42,12 @@ struct Run {
   std::uint64_t* numerical_impl_flags = nullptr; // Optional host intersection across all chunks.
 };
 
+// Cold loader step: disk row-major group/block scales -> native runtime layout;
+// raw SVD down -> BF16 down_eff = down_raw / smooth. out codes, up, smooth and
+// global scale (NVFP4) are already loaded; all buffers are device resident.
+// A prepared runtime Weight must not be folded again.
+void prepare_native_layout(const Weight& out, Encoding encoding, const void* scales_nk,
+                           const __nv_bfloat16* down_raw, cudaStream_t stream);
 PreparedWeight prepare_weight(Bump& storage, const Weight& w, Encoding encoding, cudaStream_t stream);
 PreparedWeight prepare_weight(Bump& storage, const Weight& w, cudaDataType type, cudaStream_t stream);
 void multiply(Bump& scratch, const PreparedWeight& w, const Run& a, cudaStream_t stream);

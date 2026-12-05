@@ -84,7 +84,7 @@ I03 细化为六个独立子任务（不增加一级任务总数）。
 | I03.2 | **完成**：两种 signed INT4 W4A16 | 256字节组合精确解码、三Walsh组、H3/Qwen生产shape HMMA；[记录](features/I03.2-int4-a16.md) |
 | I03.3 | **完成**：NVFP4 E2M1、块/全局scale、H16 | 2032码值组合、尾部、NaN隔离、生产QKV；[记录](features/I03.3-nvfp4-a16.md) |
 | I03.4 | **完成**：FP8 E4M3FN/E5M2 A16 | 全512编码、非有限隔离、实际H3 QKV/out shape；[记录](features/I03.4-fp8-a16.md) |
-| I03.5 | Smooth Scale、SVDQuant与LoRA | native prepared布局、原输入域D_eff、低秩/外部分支叠加，分块与测量一致 |
+| I03.5 | **完成**：Smooth Scale、SVDQuant与LoRA | 6组实机、精确布局/fold、rank32/64/0、外部rank3、gate/快照/分块；[记录](features/I03.5-svd-a16.md) |
 | I03.6 | 真实权重、性能及全量回归 | Qwen真实350个W4投影；实际native INT4/NVFP4/FP8权重若缺失，明确记录阻塞；不可把合成/转换夹具当作独立真实checkpoint |
 
 ## 执行顺序
@@ -112,7 +112,7 @@ I01 → I02（原 Ref2VA INT8 真实权重）→ I03 / I04 → I05 / I06 → I07
 
 ## 当前下一步
 
-I03.5：Smooth Scale、SVDQuant prepared低秩及外部LoRA；I03.1–I03.4完成，I03.5–I03.6待完成，19项一级任务。
+I03.6：真实Qwen 350投影、真实shape性能、干净回归；I03.1–I03.5完成，独立native INT4/NVFP4/FP8权重缺失验收边界保留，19项一级任务。
 
 ## 任务完成记录约定
 

@@ -28,7 +28,13 @@ template<class T>
 struct FloatRows {
   const T* src;
   int cols;
-  __device__ float operator()(int row, int col) const { return widen(src[std::size_t(row) * cols + col]); }
+  const __nv_bfloat16* smooth = nullptr;
+  __device__ float operator()(int row, int col) const {
+    const float v = widen(src[std::size_t(row) * cols + col]);
+    if (!smooth) return v;
+    const float s = widen(smooth[col]);
+    return isfinite(s) && s > 0.f ? v / s : CUDART_NAN_F;
+  }
 };
 
 __device__ int signed_nibble(const std::uint8_t* codes, std::size_t i) {
@@ -149,8 +155,9 @@ void prepare(Load load, __half* dst, int* exponents, int rows, int cols, cudaStr
 }
 
 template<class T>
-void prepare_float(const T* src, Rotation rot, __half* dst, int* exponents, int rows, int cols, cudaStream_t stream) {
-  const FloatRows<T> load{src, cols};
+void prepare_float(const T* src, Rotation rot, __half* dst, int* exponents, int rows, int cols, cudaStream_t stream,
+                   const __nv_bfloat16* smooth) {
+  const FloatRows<T> load{src, cols, smooth};
   switch (rot) {
     case Rotation::none: return prepare<Rotation::none>(load,dst,exponents,rows,cols,stream);
     case Rotation::convrot256: return prepare<Rotation::convrot256>(load,dst,exponents,rows,cols,stream);
@@ -163,11 +170,11 @@ void prepare_float(const T* src, Rotation rot, __half* dst, int* exponents, int 
 }
 
 void prepare_input(const void* src, cudaDataType type, Rotation rot, __half* dst, int* exponents,
-                   int rows, int cols, cudaStream_t stream) {
+                   int rows, int cols, cudaStream_t stream, const __nv_bfloat16* smooth = nullptr) {
   switch (type) {
-    case CUDA_R_32F: return prepare_float(static_cast<const float*>(src),rot,dst,exponents,rows,cols,stream);
-    case CUDA_R_16F: return prepare_float(static_cast<const __half*>(src),rot,dst,exponents,rows,cols,stream);
-    case CUDA_R_16BF: return prepare_float(static_cast<const __nv_bfloat16*>(src),rot,dst,exponents,rows,cols,stream);
+    case CUDA_R_32F: return prepare_float(static_cast<const float*>(src),rot,dst,exponents,rows,cols,stream,smooth);
+    case CUDA_R_16F: return prepare_float(static_cast<const __half*>(src),rot,dst,exponents,rows,cols,stream,smooth);
+    case CUDA_R_16BF: return prepare_float(static_cast<const __nv_bfloat16*>(src),rot,dst,exponents,rows,cols,stream,smooth);
     default: throw std::invalid_argument("a16: unsupported floating input type");
   }
 }
@@ -227,6 +234,36 @@ __global__ void swiglu_kernel(const float* x, float* y, int rows, int cols) {
   }
 }
 
+__global__ void transpose_group_scales(const __half* src, __half* dst, int rows, int groups) {
+  const auto count = std::size_t(rows) * groups;
+  for (std::size_t i = std::size_t(blockIdx.x)*blockDim.x+threadIdx.x;
+       i < count; i += std::size_t(gridDim.x)*blockDim.x)
+    dst[(i % groups)*rows+i/groups] = src[i];
+}
+
+__global__ void pack_fp4_scales(const std::uint8_t* src, std::uint32_t* dst, int rows, int blocks, int stride) {
+  const auto count = std::size_t((blocks+3)/4)*stride;
+  for (std::size_t i = std::size_t(blockIdx.x)*blockDim.x+threadIdx.x;
+       i < count; i += std::size_t(gridDim.x)*blockDim.x) {
+    const int row = int(i % stride), block = int(i / stride)*4;
+    std::uint32_t word = 0;
+    if (row < rows)
+      for (int j = 0; j < 4 && block+j < blocks; ++j)
+        word |= std::uint32_t(src[std::size_t(row)*blocks+block+j]) << (8*j);
+    dst[i] = word;
+  }
+}
+
+__global__ void fold_svd_down(const __nv_bfloat16* src, const __nv_bfloat16* smooth,
+                              __nv_bfloat16* dst, int rank, int cols) {
+  const auto count = std::size_t(rank)*cols;
+  for (std::size_t i = std::size_t(blockIdx.x)*blockDim.x+threadIdx.x;
+       i < count; i += std::size_t(gridDim.x)*blockDim.x) {
+    const float s = widen(smooth[i % cols]);
+    dst[i] = __float2bfloat16_rn(isfinite(s) && s > 0.f ? widen(src[i])/s : CUDART_NAN_F);
+  }
+}
+
 unsigned grid_for(std::size_t count) {
   return unsigned(std::min((count + k_threads - 1) / k_threads, std::size_t(65535)));
 }
@@ -251,8 +288,9 @@ Rotation validate_weight(const Weight& w, Encoding encoding, bool execute) {
   if (w.rows <= 0 || w.cols <= 0 ||
       std::size_t(w.rows) * w.cols > std::numeric_limits<std::size_t>::max() / 16)
     throw std::invalid_argument("a16: invalid weight shape");
-  if (w.rank || w.lora_up || w.lora_down || w.smooth_scale)
-    throw std::invalid_argument("a16: unsupported weight encoding");
+  if (w.rank || w.lora_up || w.lora_down ||
+      (w.smooth_scale && encoding != Encoding::group_i4 && encoding != Encoding::nvfp4))
+    throw std::invalid_argument("a16: unsupported weight encoding; use FP32 Linear for native SVD factors");
   if (execute && !w.codes) throw std::invalid_argument("a16: null weight");
   if (encoding == Encoding::nvfp4) {
     if (w.w_scale || w.group_size != 16 || w.cols % 16 ||
@@ -290,6 +328,52 @@ void validate_run(const PreparedWeight& w, const Run& a) {
 
 }
 
+void prepare_native_layout(const Weight& out, Encoding encoding, const void* scales_nk,
+                           const __nv_bfloat16* down_raw, cudaStream_t stream) {
+  if (encoding != Encoding::group_i4 && encoding != Encoding::nvfp4)
+    throw std::invalid_argument("a16 native layout: expected grouped INT4 or NVFP4");
+  if (out.rank < 0 || out.rank > int4::max_rank ||
+      (out.rank > 0 && (!out.lora_down || !out.lora_up || !down_raw)) ||
+      (out.rank == 0 && down_raw) || !scales_nk)
+    throw std::invalid_argument("a16 native layout: invalid SVD factors or scales");
+  if (out.rank > 0) {
+    const auto bytes = std::size_t(out.rank)*out.cols*sizeof(__nv_bfloat16);
+    // Distinct source and destination ensure retrying cannot divide the raw factor twice.
+    if (out.cols <= 0 || overlaps(down_raw,bytes,out.lora_down,bytes))
+      throw std::invalid_argument("a16 native layout: overlapping raw and effective down factors");
+  }
+  auto main = out;
+  main.rank = 0; main.lora_up = nullptr; main.lora_down = nullptr;
+  (void)validate_weight(main,encoding,true);
+  if (encoding == Encoding::group_i4) {
+    const int groups = out.cols/out.group_size;
+    const auto count = std::size_t(out.rows)*groups;
+    if (overlaps(scales_nk,count*sizeof(__half),out.w_scale,count*sizeof(__half)))
+      throw std::invalid_argument("a16 native layout: overlapping group scales");
+    transpose_group_scales<<<grid_for(count),k_threads,0,stream>>>(
+        static_cast<const __half*>(scales_nk),const_cast<__half*>(out.w_scale),out.rows,groups);
+  } else {
+    const int blocks = out.cols/16, stride = nvfp4::scale_row_stride(out.rows);
+    const auto count = std::size_t((blocks+3)/4)*stride;
+    if (reinterpret_cast<std::uintptr_t>(out.block_scale)%alignof(std::uint32_t) ||
+        overlaps(scales_nk,std::size_t(out.rows)*blocks,out.block_scale,count*sizeof(std::uint32_t)))
+      throw std::invalid_argument("a16 native layout: unaligned or overlapping block scales");
+    pack_fp4_scales<<<grid_for(count),k_threads,0,stream>>>(static_cast<const std::uint8_t*>(scales_nk),
+        reinterpret_cast<std::uint32_t*>(const_cast<std::uint8_t*>(out.block_scale)),out.rows,blocks,stride);
+  }
+  CUDA_CHECK(cudaGetLastError());
+  if (out.rank > 0) {
+    auto* dst = const_cast<__nv_bfloat16*>(out.lora_down);
+    const auto count = std::size_t(out.rank)*out.cols;
+    if (out.smooth_scale) {
+      fold_svd_down<<<grid_for(count),k_threads,0,stream>>>(down_raw,out.smooth_scale,dst,out.rank,out.cols);
+      CUDA_CHECK(cudaGetLastError());
+    } else {
+      CUDA_CHECK(cudaMemcpyAsync(dst,down_raw,count*sizeof(*dst),cudaMemcpyDeviceToDevice,stream));
+    }
+  }
+}
+
 PreparedWeight prepare_weight(Bump& storage, const Weight& w, Encoding encoding, cudaStream_t stream) {
   const auto rotation = validate_weight(w,encoding,storage.base != nullptr);
   const bool integer = integer_rows(encoding);
@@ -299,8 +383,10 @@ PreparedWeight prepare_weight(Bump& storage, const Weight& w, Encoding encoding,
   const int scale_count = (integer || fp8_rows(encoding)) ? w.rows : (encoding == Encoding::nvfp4 ? 1 : 0);
   auto* scale = scale_count ? storage.alloc<float>(scale_count) : nullptr;
   auto* bias = storage.alloc<__nv_bfloat16>(w.rows);
+  auto* smooth = (encoding == Encoding::group_i4 || encoding == Encoding::nvfp4)
+                     ? storage.alloc<__nv_bfloat16>(w.cols) : nullptr;
   PreparedWeight out{.codes=codes,.exponents=exponents,.scale=w.scale ? scale : nullptr,.bias=w.bias ? bias : nullptr,
-                     .rows=w.rows,.cols=w.cols,.rotation=rotation,.encoding=encoding,.stream=stream};
+                     .smooth=w.smooth_scale ? smooth : nullptr,.rows=w.rows,.cols=w.cols,.rotation=rotation,.encoding=encoding,.stream=stream};
   if (!storage.base) return out;
   CUDA_CHECK(cudaGetDevice(&out.device));
   if (integer) {
@@ -330,6 +416,8 @@ PreparedWeight prepare_weight(Bump& storage, const Weight& w, Encoding encoding,
     CUDA_CHECK(cudaMemcpyAsync(scale,w.scale,std::size_t(scale_count)*sizeof(float),cudaMemcpyDeviceToDevice,stream));
   if (w.bias)
     CUDA_CHECK(cudaMemcpyAsync(bias,w.bias,std::size_t(w.rows)*sizeof(*bias),cudaMemcpyDeviceToDevice,stream));
+  if (w.smooth_scale)
+    CUDA_CHECK(cudaMemcpyAsync(smooth,w.smooth_scale,std::size_t(w.cols)*sizeof(*smooth),cudaMemcpyDeviceToDevice,stream));
   return out;
 }
 
@@ -361,7 +449,7 @@ void multiply(Bump& scratch, const PreparedWeight& w, const Run& a, cudaStream_t
     const int m = std::min(chunk, a.rows - row);
     const auto* src = static_cast<const std::byte*>(a.x) + std::size_t(row)*k*elem;
     auto* y = a.y + std::size_t(row)*n;
-    prepare_input(src,a.x_type,w.rotation,x,x_exp,m,k,stream);
+    prepare_input(src,a.x_type,w.rotation,x,x_exp,m,k,stream,w.smooth);
     const auto bits = reinterpret_cast<std::uintptr_t>(w.codes) | reinterpret_cast<std::uintptr_t>(x) |
                       reinterpret_cast<std::uintptr_t>(y);
     const auto alignment = std::uint32_t(std::min<std::uintptr_t>(16, bits & (0 - bits)));

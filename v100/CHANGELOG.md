@@ -106,3 +106,8 @@
 
 - 明确E4M3FN/E5M2编码，复用A16 half snapshot/FP32恢复，可选每输出行FP32 scale。全512编码、502有限码的8032输出精确，10非有限码按既有NaN合同隔离；H3 QKV/out生产shape HMMA，全部先前低比特测试通过。[实现](features/I03.4-fp8-a16.md)、[实测](benchmarks/2026-12-05-I03.4-fp8-a16.md)。
 - 低层A16显式dtype接口，未新增现代Format/CLI或完整FP8 loader，不隐式支持MXFP8；真实FP8 checkpoint未找到。I03.5–I03.6剩余。
+
+## 2026-12-05 — I03.5: Smooth Scale and native SVD A16
+
+- 新增SM70 cold layout准备：INT4 scale转置、NVFP4 K64/N4 pack、BF16 D_eff fold；main仅对原输入除smooth及旋转，SVD/外部LoRA均消费原x。六组实机，rank0/32/64+外部rank3、gate/快照/分块，真实H3 shape合成权重，精确布局及fold通过；6 L0回归、30入口零spill、SM86 3对象、lint0。[实现](features/I03.5-svd-a16.md)、[实测](benchmarks/2026-12-05-I03.5-svd-a16.md)。
+- 真实校准权重与完整loader尚未验；I03.6待完成，19项一级任务。

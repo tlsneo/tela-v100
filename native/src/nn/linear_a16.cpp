@@ -44,21 +44,38 @@ PreparedLinearF32 Linear::prepare_f32(Ctx& c) const {
   }
   PreparedLinearF32 out;
   out.chunk_rows = chunk_rows;
-  out.branches.reserve(branch.size());
+  out.branches.reserve(branch.size() + (weight.rank > 0 ? 1 : 0));
   using linear::a16::Encoding;
   Encoding encoding = Encoding::bf16;
   if (format == linear::Format::int8) encoding = Encoding::i8;
   if (format == linear::Format::nvfp4) encoding = Encoding::nvfp4;
   if (format == linear::Format::int4)
     encoding = weight.hadamard == 256 && weight.group_size == 0 ? Encoding::convrot_i4 : Encoding::group_i4;
+  const bool native = encoding == Encoding::group_i4 || encoding == Encoding::nvfp4;
+  if (weight.rank < 0 || weight.rank > linear::int4::max_rank ||
+      (!native && (weight.rank || weight.lora_down || weight.lora_up)) ||
+      (weight.rank > 0 && !c.is_measuring() && (!weight.lora_down || !weight.lora_up)) ||
+      (weight.rank == 0 && bool(weight.lora_down) != bool(weight.lora_up)))
+    throw std::invalid_argument("Linear FP32: invalid native SVD factors");
+  // Only the packed residual sees x / smooth and rotation. The loader has
+  // already folded smooth into the internal down factor; both down projections
+  // therefore consume the original FP32 input.
+  const int rank = weight.rank;
+  const auto* down_eff = weight.lora_down;
+  const auto* up_raw = weight.lora_up;
+  weight.rank = 0; weight.lora_down = nullptr; weight.lora_up = nullptr;
   out.main = linear::a16::prepare_weight(c.scratch,weight,encoding,c.stream);
+  auto append = [&](const __nv_bfloat16* a, const __nv_bfloat16* b, int r, float scale) {
+    const auto down = linear::a16::prepare_weight(c.scratch,
+        {.codes=const_cast<__nv_bfloat16*>(a),.rows=r,.cols=in_features()},CUDA_R_16BF,c.stream);
+    const auto up = linear::a16::prepare_weight(c.scratch,
+        {.codes=const_cast<__nv_bfloat16*>(b),.rows=out_features(),.cols=r},CUDA_R_16BF,c.stream);
+    out.branches.push_back({down,up,scale});
+  };
+  if (rank > 0) append(down_eff,up_raw,rank,1.f);
   for (const auto& f : branch) {
     if (f.rank <= 0 || f.scale == 0.f) continue;
-    const auto down = linear::a16::prepare_weight(c.scratch,
-        {.codes=const_cast<__nv_bfloat16*>(f.a),.rows=f.rank,.cols=in_features()},CUDA_R_16BF,c.stream);
-    const auto up = linear::a16::prepare_weight(c.scratch,
-        {.codes=const_cast<__nv_bfloat16*>(f.b),.rows=out_features(),.cols=f.rank},CUDA_R_16BF,c.stream);
-    out.branches.push_back({down,up,f.scale});
+    append(f.a,f.b,f.rank,f.scale);
   }
   return out;
 }
