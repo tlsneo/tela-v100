@@ -28,7 +28,7 @@
 | F02.07 | 分块解量化与 FP16 workspace 复用 | I02,I03,I08 | 核心 | 压缩权重常态存储，限制临时显存，不重复无谓解码 |
 | F02.08 | fused dequant GEMM、register decode、Wide-T MMA、TurboMind/CUTLASS 专用内核 | R10V,I11 | 候选 | 以实际 H3 大矩阵验证优于基础 cuBLAS 路径且许可/依赖可控 |
 
-I02 已实现并验收 A16 Linear/MLP（F02.01/.02、F02.04/.05/.06/.07 的 I02 范围），真实 Ref2VA 主 DiT 200 个 INT8 投影全部通过抽样对照，8 个生产 shape 所选 Lt 算法带 HMMA 标志；[最终验收](features/I02.6-real-ref2va.md)。I03 已实现低比特A16及Smooth/SVD，并验收原始Qwen packed INT4 350个投影；实际native SVDQuant/NVFP4/FP8权重缺失的真实验收仍阻塞（[I03.6](features/I03.6-real-qwen-int4.md)）。完整Block、跨步缓存/预取仍由I04/I05/I08/I11实现。融合内核不得以小批 LLM decode 性能替代 H3 大矩阵实测。
+I02 已实现并验收 A16 Linear/MLP（F02.01/.02、F02.04/.05/.06/.07 的 I02 范围），真实 Ref2VA 主 DiT 200 个 INT8 投影全部通过抽样对照，8 个生产 shape 所选 Lt 算法带 HMMA 标志；[最终验收](features/I02.6-real-ref2va.md)。I03 已实现低比特A16及Smooth/SVD，并验收原始Qwen packed INT4 350个投影；实际native SVDQuant/NVFP4/FP8权重缺失的真实验收仍阻塞（[I03.6](features/I03.6-real-qwen-int4.md)）。I04已完成FP32 NN计算链真实权重验收；完整Block、跨步缓存/预取仍由I05/I08/I11实现。融合内核不得以小批 LLM decode 性能替代 H3 大矩阵实测。
 
 ## F03 — Volta Attention
 
@@ -40,6 +40,8 @@ I02 已实现并验收 A16 Linear/MLP（F02.01/.02、F02.04/.05/.06/.07 的 I02 
 | F03.04 | FP32 LSE、Ring block merge | R11V,I04,I10 | 核心/候选 | LSE 输出正确；Ring 是候选模式，空块和全 mask 定义明确 |
 | F03.05 | Tela Spark sparse Attention | R16,I11 | 扩展 | 保留原 planner、保护区、选块与 cache 语义；质量/速度对照 |
 | F03.06 | Head pipeline，Attention 与通信重叠 | I10,I11 | 候选 | 等价输出、实际跨卡重叠及整体收益 |
+
+I04 的 F03.01–.04 计算层范围已验收：[I04.6](features/I04.6-real-ref2va.md)。包括native密集attention、D64/72/128、GQA、有效长度/因果/区间/prefix mask、QK/RoPE及FP32 LSE；真实Qwen/VAE/DWD缓存和位置语义、真正跨GPU Ring、indexed sparse/Spark及通信重叠仍待I06/I10/I11等任务验证。
 
 ## F04 — 多 GPU 并发
 

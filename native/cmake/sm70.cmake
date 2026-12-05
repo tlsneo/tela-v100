@@ -30,6 +30,7 @@ if(H3_TESTS)
     tests/l0/nn_a16_svd.cu
     tests/l1/nn_a16_checkpoint.cu
     tests/l1/nn_a16_qwen_checkpoint.cu
+    tests/l1/nn_volta_ref2va.cu
   )
   foreach(file IN LISTS h3_sm70_tests)
     get_filename_component(name ${file} NAME_WE)

@@ -38,6 +38,7 @@
 | 2026-12-05 | [I04.3 mask/LSE](2026-12-05-I04.3-mask-lse.md) | 因果、区间、prefix、空分片、FP32 LSE及单卡分片合并 |
 | 2026-12-05 | [I04.4 norm/RoPE](2026-12-05-I04.4-norm-rope.md) | FP32归一化、QKV准备、V缩放和恢复、生产shape |
 | 2026-12-05 | [I04.5 nn integration](2026-12-05-I04.5-nn-f32.md) | 组合计算链、分段gate、Ctx scratch与生产shape |
+| 2026-12-05 | [I04.6 real Ref2VA](2026-12-05-I04.6-real-ref2va.md) | 原始H256 INT8、首尾Block权重与4096-token抽样FP64，最终回归 |
 
 ## 比较规则
 

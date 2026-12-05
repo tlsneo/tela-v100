@@ -146,3 +146,9 @@
 
 - 新增nn::NormF32/AttentionF32，组合A16 QKV、Q/K RMS/RoPE、native dense attention、V恢复、out投影、分段gate/residual与现有FP32 SwiGLU MLP；Ctx measure/replay一致，拒绝未支持的sparse/reuse plan。独立有效长度隔离Q/K/V padding及V peak。3组V100实测，合成H3 4096×5376、H56/D128、FF14336为65.4694ms，相对L2 1.58e-6（3行全部列）；6个更新CUDA入口零spill，SM86 3对象、lint0。[实现](features/I04.5-nn-f32.md)、[实测](benchmarks/2026-12-05-I04.5-nn-f32.md)。
 - I04.6真实权重与最终回归待完成；18项一级任务。不是实际模型Block或完整推理。
+
+## 2026-12-05 — I04.6: real Ref2VA INT8 dense NN and final regression
+
+- 新增L1真实权重验收：第0/49层3-token完整独立FP64参考、第0层4096-token抽样独立QKV及下游计算。真实QKV/out/FC1/FC2与四个Norm权重，原epsilon，合成激活/调制/RoPE；生产22020096输出全有限且重放逐位一致；两阶段Gate FMA精确，QKV/Attention/MLP投影误差最大0.00051131839。4096-token单V100 67.1683ms，复测65.2752ms，operand+scratch 1.384GiB；非整模型显存/时延。[最终验收](features/I04.6-real-ref2va.md)、[性能及失败诊断](benchmarks/2026-12-05-I04.6-real-ref2va.md)。
+- 干净SM70构建72步、最终20通过/2原fixture缺失跳过/0失败，12个L0及3个L1全部通过；200个Ref2VA和350个Qwen实际投影回归；14个I04 kernel入口零spill，6个SM86相关对象编译、lint0。保留真实权重测试中残差抵消及LSE/logit误差诊断；无现代GPU实机运行。
+- I04六子任务全部完成，17项一级任务。I03真实native INT4/SVDQuant/NVFP4/FP8权重验收仍阻塞。推荐I05实际H3 Block、时步/模态条件、loader及逐层对照；未验整模型推理、多GPU或生成质量。

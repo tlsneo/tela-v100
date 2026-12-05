@@ -21,8 +21,9 @@
 |---|---|---|
 | I01 | VERIFIED：SM70 foundation，六个子任务全部完成，M1达成（非完整推理） | [最终验收](features/I01.6-regression.md) |
 | I02 | VERIFIED：六子任务完成；原生A16与真实Ref2VA 200投影/8个大矩阵验收 | [最终验收](features/I02.6-real-ref2va.md) |
+| I04 | VERIFIED：六子任务完成；native Volta Attention/FP32 Norm/RoPE/A16 NN计算链，真实Ref2VA第0/49层权重与4096-token验收 | [最终验收](features/I04.6-real-ref2va.md) |
 
-## 剩余任务（18 项）
+## 剩余任务（17 项）
 
 以下各项当前均为未完成。验收条件须细化为可复现测试，完成时更新 FEATURES 与 CHANGELOG。不能以编译单元成功或独立 probe 通过代替引擎验收。
 
@@ -33,7 +34,6 @@
 | R12V | P0/P1 | 真实tensor数据、完整loader与量化格式补充验证 | R12 | Ref2VA主DiT 200个W8A16及Qwen packed INT4 350个投影已验（I02.6/I03.6）；余完整loader、Video FP16/INT8、Audio完整schema与LoRA；按需INT4/NVFP4真实权重与codec，保留原文件 |
 | R13 | P0 | 本地 Raylight 四+二并行及数值调用链 | R03 | 逐阶段标注 token/模态/时间/精度/collective，确定可移植算法 |
 | I03 | P0 | 低比特A16实现完成；仅余真实native/FP8验收（BLOCKED） | R10,R12,I02 | 补充实际校准native INT4/SVDQuant、NVFP4、FP8文件并独立逐投影验证；Qwen 350/350及合成已验 |
-| I04 | P0 | SM70 dense Attention、Norm、RoPE、MLP | R11V,I02 | 真实 H3 shape/mask/LSE/溢出测试通过 |
 | I05 | P1 | 单 Block 与最小端到端 H3 | I02,I04 | 逐层对照及小尺寸真实输出；单卡容量不足用明确 streaming |
 | I06 | P1 | Qwen3-VL、Image/Video/Audio VAE 与 PPC codec | I01,I05 | 逐组件验证，原帧和媒体对照、音画正确 |
 | R15 | P1 | NCCL P2P/All-to-All/AllGather 实测 | R07 | 组内/跨组吞吐、时延、rank绑定与失败行为 |
@@ -89,7 +89,7 @@ I03 细化为六个独立子任务（不增加一级任务总数）。
 
 ## I04 — SM70 dense attention and FP32 model primitives
 
-I04 细化六子任务。I03真实低比特文件缺失不阻塞本路线。R11V已实测三个参考后端；生产采用无外部运行时依赖的 native WMMA/online softmax 实现，参考后端只作为性能/能力基线。
+I04 六子任务均已验收并完成，不再计入一级剩余任务。I03真实低比特文件缺失不阻塞本路线。R11V已实测三个参考后端；生产采用无外部运行时依赖的 native WMMA/online softmax 实现，参考后端只作为性能/能力基线。完整模型Block、真实条件及生成由I05/I06验收。
 
 | ID | 内容 | 验收 |
 |---|---|---|
@@ -98,7 +98,7 @@ I04 细化六子任务。I03真实低比特文件缺失不阻塞本路线。R11V
 | I04.3 | **完成**：Mask、有效长度、segment、LSE | causal offset/valid lengths/row ranges、prefix及空key/全mask、FP32自然对数LSE、分片合并；18组实机及6入口零spill，[记录](features/I04.3-mask-lse.md) |
 | I04.4 | **完成**：FP32 RMSNorm/AdaNorm、QK Norm/RoPE | H3 packed QKV及48对split-half RoPE，动态V缩放/恢复；9组GPU、生产shape、8入口零spill，[记录](features/I04.4-norm-rope.md) |
 | I04.5 | **完成**：FP32 nn Attention/Linear/MLP集成 | Ctx measure/replay、dense plan guard、gate/residual；3组实机、4096×5376生产shape；[记录](features/I04.5-nn-f32.md) |
-| I04.6 | 真实Ref2VA投影接入、生产尺寸及回归 | 实际权重、合成activation独立参考；长序列耗时、显存预算、干净构建与SM86编译兼容；完整模型/生成I05 |
+| I04.6 | **完成**：真实Ref2VA投影接入、生产尺寸及回归 | 第0/49层真实权重，3-token全独立FP64及4096-token抽样参考；20通过/2原fixture跳过/0失败，14入口零spill、SM86编译；[最终验收](features/I04.6-real-ref2va.md) |
 
 ## 执行顺序
 
@@ -125,7 +125,7 @@ I01 → I02（原 Ref2VA INT8 真实权重）→ I03 / I04 → I05 / I06 → I07
 
 ## 当前下一步
 
-R11V、I04.1–I04.5完成；I04.6真实Ref2VA权重集成与最终回归待完成，18项一级任务。I03真实权重验收仍阻塞。
+R11V、I04.1–I04.6全部完成，17项一级任务。I03真实权重验收仍阻塞，不阻塞标准Ref2VA INT8路线。下一步I05：接入真实H3 Block、原始时步/模态调制、完整loader与逐层参考，再推进单卡最小生成；R07/R13/R15可独立推进通信前置工作。
 
 ## 任务完成记录约定
 
