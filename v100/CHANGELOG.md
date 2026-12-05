@@ -126,3 +126,8 @@
 
 - 原生WMMA FP16 QKV、FP32 QK/PV/online softmax/O；SM70 fragment 768坐标全部验，warp内probability转换，Q常驻寄存器，共享Q/KV复用，64K tile、128Q tile，34,816B smem，零全score分配。四组实机通过，M4096 H56 16.1437ms、M16384 H14 60.5560ms，初版97.8838/386.9723ms；仍慢于R11V优化参考。210 registers零spill，SM86对象编译，lint0。[实现](features/I04.1-volta-dense.md)、[报告](benchmarks/2026-12-05-I04.1-volta-dense.md)。
 - I04.2–6待完成，18项一级任务，生产仅D128无mask等头；完整模型未支持。
+
+## 2026-12-05 — I04.2: D64/D72 and GQA
+
+- 同一Volta kernel增加D64、内部D80逻辑D72及GQA头映射；独立Q/K/V/O stride、非对齐scalar加载、尾维0填充、padding输出隔离。10组实机，Qwen64Q/8KV D128与视觉16头D72生产shape，宽幅Q/K/V及小矩阵逐元素FP64通过，3入口零spill。[实现](features/I04.2-gqa-strides.md)、[实测](benchmarks/2026-12-05-I04.2-gqa-strides.md)。
+- I04.3–6待完成，18项一级任务；不代表完整Qwen/VAE或真实模型激活已验。

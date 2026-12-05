@@ -33,7 +33,7 @@ using V = wm::fragment<wm::matrix_b,16,16,16,__half,wm::row_major>;
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
 constexpr unsigned k_warp_mask = 0xffffffffu;
-template<int D>
+template<int D,int LogicalD>
 __device__ void load_tile(__half* dst, View<const __half> src, int head, int begin, int rows, int length) {
   constexpr int ld=D+8;
   const bool aligned=(reinterpret_cast<std::uintptr_t>(src.data)%16==0) &&
@@ -41,7 +41,7 @@ __device__ void load_tile(__half* dst, View<const __half> src, int head, int beg
   for(int i=threadIdx.x;i<rows*D/8;i+=blockDim.x) {
     const int row=i/(D/8),col=(i%(D/8))*8;
     uint4 data{};
-    if(begin+row<length) {
+    if(col<LogicalD && begin+row<length) {
       const auto* ptr=src.data+std::int64_t(head)*src.head_stride+std::int64_t(begin+row)*src.row_stride+col;
       if(aligned)data=*reinterpret_cast<const uint4*>(ptr);
       else {
@@ -125,14 +125,14 @@ __device__ void softmax(Acc (&qk)[k_keys/16],float (&mx)[2],float (&sum)[2],
 
 #endif
 
-template<int D>
+template<int D,int LogicalD=D>
 __global__ __launch_bounds__(k_threads,1) void dense(Args a) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
   __shared__ Tiles<D> sm;
   constexpr int ld=Tiles<D>::ld;
   const int warp=threadIdx.x/32,lane=threadIdx.x%32;
-  const int head=blockIdx.y,q_begin=int(blockIdx.x)*k_warps*k_query;
-  load_tile<D>(sm.q,a.q,head,q_begin,k_warps*k_query,a.queries);
+  const int head=blockIdx.y,kv_head=head/(a.heads/a.kv_heads),q_begin=int(blockIdx.x)*k_warps*k_query;
+  load_tile<D,LogicalD>(sm.q,a.q,head,q_begin,k_warps*k_query,a.queries);
   __syncthreads();
   A query[D/16];
   Acc acc[D/16];
@@ -144,8 +144,8 @@ __global__ __launch_bounds__(k_threads,1) void dense(Args a) {
   __syncthreads();
   float mx[2]={-CUDART_INF_F,-CUDART_INF_F},sum[2]={0.f,0.f};
   for(int start=0;start<a.keys;start+=k_keys) {
-    load_tile<D>(sm.kv.k,a.k,head,start,k_keys,a.keys);
-    load_tile<D>(sm.kv.v,a.v,head,start,k_keys,a.keys);
+    load_tile<D,LogicalD>(sm.kv.k,a.k,kv_head,start,k_keys,a.keys);
+    load_tile<D,LogicalD>(sm.kv.v,a.v,kv_head,start,k_keys,a.keys);
     __syncthreads();
     Acc qk[k_keys/16];
 #pragma unroll
@@ -182,7 +182,7 @@ __global__ __launch_bounds__(k_threads,1) void dense(Args a) {
 #pragma unroll
     for(int i=0;i<Acc::num_elements;++i) {
       const int row=q_begin+warp*k_query+acc_row(lane,i),col=c*16+acc_col(lane,i);
-      if(row<a.queries) {
+      if(row<a.queries && col<LogicalD) {
         const float denom=sum[(i>>1)&1];
         a.out.data[std::int64_t(row)*a.out.row_stride+std::int64_t(head)*a.out.head_stride+col]
             = denom==0.f?0.f:acc[c].x[i]/denom;
@@ -214,8 +214,8 @@ std::size_t extent(View<T> v,int rows,int heads,int dim,bool execute) {
 void validate(const Args& a,bool execute) {
   if(a.queries<=0||a.keys<=0||a.queries>std::numeric_limits<int>::max()-64||
      a.keys>std::numeric_limits<int>::max()-64||a.heads<=0||a.heads>65535||
-     a.kv_heads!=a.heads||a.dim!=128||!std::isfinite(a.scale)||a.scale<=0.f)
-    throw std::invalid_argument("volta attention: invalid dense D128 shape or scale");
+     a.kv_heads<=0||a.heads%a.kv_heads||(a.dim!=64&&a.dim!=72&&a.dim!=128)||!std::isfinite(a.scale)||a.scale<=0.f)
+    throw std::invalid_argument("volta attention: invalid dense shape or scale");
   const auto q=extent(a.q,a.queries,a.heads,a.dim,execute);
   const auto k=extent(a.k,a.keys,a.kv_heads,a.dim,execute);
   const auto v=extent(a.v,a.keys,a.kv_heads,a.dim,execute);
@@ -231,7 +231,12 @@ void attend(const Args& a,cudaStream_t stream) {
   CUDA_CHECK(cudaDeviceGetAttribute(&major,cudaDevAttrComputeCapabilityMajor,device));
   CUDA_CHECK(cudaDeviceGetAttribute(&minor,cudaDevAttrComputeCapabilityMinor,device));
   if(major!=7||minor!=0)throw std::invalid_argument("volta attention: requires SM70");
-  dense<128><<<dim3((a.queries+k_warps*k_query-1)/(k_warps*k_query),a.heads),k_threads,0,stream>>>(a);
+  const dim3 grid(1+(a.queries-1)/(k_warps*k_query),a.heads);
+  switch(a.dim) {
+    case 64: dense<64><<<grid,k_threads,0,stream>>>(a);break;
+    case 72: dense<80,72><<<grid,k_threads,0,stream>>>(a);break;
+    case 128:dense<128><<<grid,k_threads,0,stream>>>(a);break;
+  }
   CUDA_CHECK(cudaGetLastError());
 }
 
