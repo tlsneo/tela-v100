@@ -12,8 +12,32 @@ struct Args {
   Weight w{};
   cudaDataType x_type = CUDA_R_32F;
   cudaDataType w_type = CUDA_R_16BF;
+  int chunk_rows = 4096;
 };
 
+// Immutable snapshot in caller-owned arena storage. Keep storage alive until all
+// uses finish; prepare again after changing weights. Use on the preparing stream/device.
+struct PreparedWeight {
+  const __half* codes = nullptr;
+  const int* exponents = nullptr;
+  const float* scale = nullptr;
+  const __nv_bfloat16* bias = nullptr;
+  int rows = 0, cols = 0, hadamard = 0;
+  cudaDataType source_type = CUDA_R_16BF;
+  int device = -1;
+  cudaStream_t stream = nullptr;
+};
+
+struct Run {
+  const void* x = nullptr;
+  float* y = nullptr;
+  int rows = 0;
+  cudaDataType x_type = CUDA_R_32F;
+  int chunk_rows = 4096;
+};
+
+PreparedWeight prepare_weight(Bump& storage, const Weight& w, cudaDataType type, cudaStream_t stream);
+void multiply(Bump& scratch, const PreparedWeight& w, const Run& a, cudaStream_t stream);
 void multiply(Bump& scratch, const Args& a, cudaStream_t stream);
 
 struct Accum {

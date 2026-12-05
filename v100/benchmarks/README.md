@@ -16,6 +16,8 @@
 
 | 2026-12-05 | [I02.4 FP32 epilogue](2026-12-05-I02.4-epilogue.md) | rank4 LoRA、分段gate与宽范围SwiGLU逐项正确性，无吞吐主张 |
 
+| 2026-12-05 | [I02.5 prepared chunks](2026-12-05-I02.5-prepared-chunks.md) | QKV M1025，chunk256尾块、显存预算与warm复用 |
+
 ## 比较规则
 
 - 固定硬件、实际 GPU/rank 绑定、驱动、工具链、代码 commit、权重及输入、计算精度、通信策略、采样与输出规格；不混合模型、分辨率、蒸馏/步数或 cold/warm 比较。

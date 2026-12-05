@@ -26,8 +26,8 @@ template<class F> void execute(F call, cudaStream_t stream) {
   check::require(c.total_bytes()==mc.total_bytes(),"epilogue scratch parity");
 }
 
-void test_branch_gate(cudaStream_t stream) {
-  constexpr int m=5,n=32,k=256,rank=4;
+template<int rank> void test_branch_gate(cudaStream_t stream) {
+  constexpr int m=5,n=32,k=256;
   std::vector<float> x(m*k), scale(n), h((m+2)*n,100000.f), table(2*n);
   std::vector<std::int8_t> w(n*k);
   std::vector<__nv_bfloat16> bias(n), down(rank*k), up(n*rank);
@@ -46,7 +46,7 @@ void test_branch_gate(cudaStream_t stream) {
   auto* dt=upload(b,table); auto* dr=upload(b,ranges);
   lora::Factors f{da,du,rank,n,0.125f};
   nn::Linear lin{.w={.codes=dw,.scale=ds,.bias=db,.rows=n,.cols=k},
-                 .format=linear::Format::int8,.branch=std::span<const lora::Factors>(&f,1)};
+                 .format=linear::Format::int8,.branch=std::span<const lora::Factors>(&f,1),.chunk_rows=2};
   nn::GateF32 gate{.h={dh,m+2,n},.scale=dt,.stride=n,.ranges=dr,.count=2,.begin=1};
   execute([&](nn::Ctx& c){lin.add_to(c,{dx,m,k},gate);},stream);
   std::vector<float> got(h.size());
@@ -81,7 +81,7 @@ void test_mlp(cudaStream_t stream) {
   Arena mem;mem.resize(1u<<20);auto b=Bump::over(mem.at(0),mem.capacity());
   auto* dx=upload(b,x);auto* dh=upload(b,h);auto* da=upload(b,a);auto* dw=upload(b,w);
   nn::Mlp mlp{.fc1={.w={.codes=da,.rows=2*f,.cols=k}},
-              .fc2={.w={.codes=dw,.rows=n,.cols=f}}};
+              .fc2={.w={.codes=dw,.rows=n,.cols=f}},.chunk_rows=3};
   execute([&](nn::Ctx& c){mlp.add_to(c,{dx,m,k},{.h={dh,m,n}});},stream);
   CUDA_CHECK(cudaMemcpy(h.data(),dh,h.size()*sizeof(float),cudaMemcpyDeviceToHost));
   double maxrel=0;
@@ -101,7 +101,9 @@ void test_mlp(cudaStream_t stream) {
 int main() {
   return check::run("nn_a16_epilogue",[] {
     auto stream=gpu::Stream::create();
-    test_branch_gate(stream);
+    test_branch_gate<1>(stream);
+    test_branch_gate<3>(stream);
+    test_branch_gate<4>(stream);
     test_mlp(stream);
   });
 }

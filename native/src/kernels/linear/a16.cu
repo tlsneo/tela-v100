@@ -136,56 +136,98 @@ unsigned grid_for(std::size_t count) {
 
 bool float_type(cudaDataType type) { return type == CUDA_R_16F || type == CUDA_R_16BF || type == CUDA_R_32F; }
 
-void validate(const Args& a) {
-  if (a.rows < 0 || a.w.rows <= 0 || a.w.cols <= 0 || !float_type(a.x_type) ||
-      (a.w_type != CUDA_R_16F && a.w_type != CUDA_R_16BF && a.w_type != CUDA_R_8I))
-    throw std::invalid_argument("a16: invalid shape or type");
-  if ((a.w_type == CUDA_R_8I) != (a.w.scale != nullptr))
+void validate_weight(const Weight& w, cudaDataType type, bool execute) {
+  if (w.rows <= 0 || w.cols <= 0 ||
+      (type != CUDA_R_16F && type != CUDA_R_16BF && type != CUDA_R_8I))
+    throw std::invalid_argument("a16: invalid weight shape or type");
+  if ((execute && type == CUDA_R_8I && !w.scale) || (type != CUDA_R_8I && w.scale))
     throw std::invalid_argument("a16: INT8 requires per-output float scale");
-  if (a.w.w_scale || a.w.block_scale || a.w.rank || a.w.lora_up ||
-      a.w.lora_down || a.w.smooth_scale || a.w.group_size)
+  if (w.w_scale || w.block_scale || w.rank || w.lora_up || w.lora_down || w.smooth_scale || w.group_size)
     throw std::invalid_argument("a16: unsupported weight encoding");
-  if (a.w.hadamard != 0 && (a.w_type != CUDA_R_8I || a.w.hadamard != 256 || a.w.cols % 256 != 0))
+  if (w.hadamard != 0 && (type != CUDA_R_8I || w.hadamard != 256 || w.cols % 256 != 0))
     throw std::invalid_argument("a16: H256 requires INT8 and K divisible by 256");
-  constexpr auto limit = std::numeric_limits<std::size_t>::max() / 16;
-  if (std::size_t(a.rows) * a.w.cols > limit || std::size_t(a.w.rows) * a.w.cols > limit ||
-      std::size_t(a.rows) * a.w.rows > limit)
-    throw std::invalid_argument("a16: shape exceeds addressable size");
+  if (std::size_t(w.rows) * w.cols > std::numeric_limits<std::size_t>::max() / 16)
+    throw std::invalid_argument("a16: weight exceeds addressable size");
 }
 
+void validate_run(const PreparedWeight& w, const Run& a) {
+  if (a.rows < 0 || a.chunk_rows <= 0 || w.rows <= 0 || w.cols <= 0 || !float_type(a.x_type))
+    throw std::invalid_argument("a16: invalid run shape, type or chunk size");
+  constexpr auto limit = std::numeric_limits<std::size_t>::max() / 16;
+  if (std::size_t(a.rows) * w.cols > limit || std::size_t(a.rows) * w.rows > limit)
+    throw std::invalid_argument("a16: input or output exceeds addressable size");
+}
+
+}
+
+PreparedWeight prepare_weight(Bump& storage, const Weight& w, cudaDataType type, cudaStream_t stream) {
+  validate_weight(w, type, storage.base != nullptr);
+  const bool i8 = type == CUDA_R_8I;
+  const auto count = std::size_t(w.rows) * w.cols;
+  auto* codes = storage.alloc<__half>(count);
+  auto* exponents = i8 ? nullptr : storage.alloc<int>(w.rows);
+  auto* scale = i8 ? storage.alloc<float>(w.rows) : nullptr;
+  auto* bias = storage.alloc<__nv_bfloat16>(w.rows);
+  PreparedWeight out{.codes=codes,.exponents=exponents,.scale=scale,.bias=w.bias ? bias : nullptr,
+                     .rows=w.rows,.cols=w.cols,.hadamard=w.hadamard,.source_type=type,.stream=stream};
+  if (!storage.base) return out;
+  if (!w.codes) throw std::invalid_argument("a16: null weight");
+  CUDA_CHECK(cudaGetDevice(&out.device));
+  if (i8) {
+    decode_i8<<<grid_for(count), k_threads, 0, stream>>>(static_cast<const std::int8_t*>(w.codes), codes, count);
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaMemcpyAsync(scale, w.scale, std::size_t(w.rows)*sizeof(float), cudaMemcpyDeviceToDevice, stream));
+  } else {
+    prepare<false>(w.codes, type, codes, exponents, w.rows, w.cols, stream);
+  }
+  if (w.bias)
+    CUDA_CHECK(cudaMemcpyAsync(bias, w.bias, std::size_t(w.rows)*sizeof(*bias), cudaMemcpyDeviceToDevice, stream));
+  return out;
+}
+
+void multiply(Bump& scratch, const PreparedWeight& w, const Run& a, cudaStream_t stream) {
+  validate_run(w,a);
+  if (a.rows == 0) return;
+  const int n = w.rows, k = w.cols;
+  const int chunk = std::min(a.rows, a.chunk_rows);
+  auto* x = scratch.alloc<__half>(std::size_t(chunk) * k);
+  auto* x_exp = scratch.alloc<int>(chunk);
+  auto* workspace = scratch.alloc(k_workspace_bytes);
+  if (!scratch.base) return;
+  if (!a.x || !a.y || !w.codes || (w.source_type == CUDA_R_8I ? !w.scale : !w.exponents))
+    throw std::invalid_argument("a16: null operand or unprepared weight");
+  int device = -1;
+  CUDA_CHECK(cudaGetDevice(&device));
+  if (device != w.device || stream != w.stream)
+    throw std::invalid_argument("a16: prepared weight belongs to another device or stream");
+  const std::size_t elem = a.x_type == CUDA_R_32F ? 4 : 2;
+  if (overlaps(a.x,std::size_t(a.rows)*k*elem,a.y,std::size_t(a.rows)*n*sizeof(float)))
+    throw std::invalid_argument("a16: overlapping input and output");
+  for (int row = 0; row < a.rows;) {
+    const int m = std::min(chunk, a.rows - row);
+    const auto* src = static_cast<const std::byte*>(a.x) + std::size_t(row)*k*elem;
+    auto* y = a.y + std::size_t(row)*n;
+    if (w.hadamard == 256) prepare<true>(src, a.x_type, x, x_exp, m, k, stream);
+    else prepare<false>(src, a.x_type, x, x_exp, m, k, stream);
+    const auto bits = reinterpret_cast<std::uintptr_t>(w.codes) | reinterpret_cast<std::uintptr_t>(x) |
+                      reinterpret_cast<std::uintptr_t>(y);
+    const auto alignment = std::uint32_t(std::min<std::uintptr_t>(16, bits & (0 - bits)));
+    dense_gemm({.w=w.codes,.x=x,.y=y,.m=m,.n=n,.k=k,
+                .ab_type=CUDA_R_16F,.cd_type=CUDA_R_32F,.compute=CUBLAS_COMPUTE_32F,
+                .min_align=alignment,.workspace=workspace,.workspace_bytes=k_workspace_bytes},stream);
+    restore<<<grid_for(std::size_t(m)*n), k_threads, 0, stream>>>(y,x_exp,w.exponents,w.scale,w.bias,m,n);
+    CUDA_CHECK(cudaGetLastError());
+    row += m;
+  }
 }
 
 void multiply(Bump& scratch, const Args& a, cudaStream_t stream) {
-  validate(a);
+  validate_weight(a.w,a.w_type,scratch.base != nullptr);
+  const Run run{.x=a.x,.y=a.y,.rows=a.rows,.x_type=a.x_type,.chunk_rows=a.chunk_rows};
+  validate_run({.rows=a.w.rows,.cols=a.w.cols},run);
   if (a.rows == 0) return;
-  const int m = a.rows, n = a.w.rows, k = a.w.cols;
-  auto* x = scratch.alloc<__half>(std::size_t(m) * k);
-  auto* w = scratch.alloc<__half>(std::size_t(n) * k);
-  auto* x_exp = scratch.alloc<int>(m);
-  auto* w_exp = a.w_type == CUDA_R_8I ? nullptr : scratch.alloc<int>(n);
-  auto* workspace = scratch.alloc(k_workspace_bytes);
-  if (!scratch.base) return;
-  if (!a.x || !a.y || !a.w.codes) throw std::invalid_argument("a16: null operand");
-  if (a.w.hadamard == 256) prepare<true>(a.x, a.x_type, x, x_exp, m, k, stream);
-  else prepare<false>(a.x, a.x_type, x, x_exp, m, k, stream);
-  if (a.w_type == CUDA_R_8I) {
-    const auto count = std::size_t(n) * k;
-    decode_i8<<<unsigned(std::min((count + k_threads - 1) / k_threads, std::size_t(65535))), k_threads, 0, stream>>>(
-        static_cast<const std::int8_t*>(a.w.codes), w, count);
-    CUDA_CHECK(cudaGetLastError());
-  } else {
-    prepare<false>(a.w.codes, a.w_type, w, w_exp, n, k, stream);
-  }
-  const auto bits = reinterpret_cast<std::uintptr_t>(w) | reinterpret_cast<std::uintptr_t>(x) |
-                    reinterpret_cast<std::uintptr_t>(a.y);
-  const auto alignment = std::uint32_t(std::min<std::uintptr_t>(16, bits & (0 - bits)));
-  dense_gemm({.w = w, .x = x, .y = a.y, .m = m, .n = n, .k = k,
-              .ab_type = CUDA_R_16F, .cd_type = CUDA_R_32F, .compute = CUBLAS_COMPUTE_32F,
-              .min_align = alignment, .workspace = workspace, .workspace_bytes = k_workspace_bytes}, stream);
-  const auto count = std::size_t(m) * n;
-  restore<<<unsigned(std::min((count + k_threads - 1) / k_threads, std::size_t(65535))), k_threads, 0, stream>>>(
-      a.y, x_exp, w_exp, a.w.scale, a.w.bias, m, n);
-  CUDA_CHECK(cudaGetLastError());
+  const auto w = prepare_weight(scratch,a.w,a.w_type,stream);
+  multiply(scratch,w,run,stream);
 }
 
 void add(const Accum& a, cudaStream_t stream) {

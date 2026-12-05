@@ -70,7 +70,7 @@ I02 当前实施中；以下子任务不重复计入20项一级任务。使用�
 | I02.2 | **完成**：普通 INT8 signed codes / FP32 scale | 三组实机测试，QKV真实shape、零spill；[记录](features/I02.2-w8a16.md) |
 | I02.3 | **完成**：H256 ConvRot、动态缩放、非有限值 | 65536基向量输出、宽范围与QKV实测；[记录](features/I02.3-h256.md) |
 | I02.4 | **完成**：FP32 epilogue、residual/gate/SwiGLU、LoRA | H256 rank4分支与分段gate、宽范围MLP逐项验；[记录](features/I02.4-epilogue.md) |
-| I02.5 | 分块执行、显式 prepared weight 复用 | 同一权重跨 token chunk 解码一次，预算、生命周期及缓存失效可控 |
+| I02.5 | **完成**：分块执行、显式 prepared weight 复用 | QKV 1025/256分块全量一致、快照变更隔离、重准备及stream guard；[记录](features/I02.5-prepared-chunks.md) |
 | I02.6 | 真实 Ref2VA INT8 权重与生产 shape 验收 | 真实 scale/权重逐层抽样、性能与误差；完整 H3 block 待 I05 |
 
 
@@ -99,7 +99,7 @@ I01 → I02（原 Ref2VA INT8 真实权重）→ I03 / I04 → I05 / I06 → I07
 
 ## 当前下一步
 
-I02.5：分块执行、显式 prepared weight 复用及显存预算；I02.1–I02.4 已完成，I02.5–I02.6 待完成，20项一级任务不变。
+I02.6：真实 Ref2VA INT8 权重逐层数值、生产 shape 性能与 Tensor Core 算法证据；I02.1–I02.5 已完成，20项一级任务不变。
 
 ## 任务完成记录约定
 

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "kernels/linear/a16.h"
 #include "kernels/linear/blas.h"
 #include "kernels/linear/linear.h"
 #include "lora/lora.h"
@@ -14,6 +15,7 @@
 #include <cstdint>
 #include <span>
 #include <type_traits>
+#include <vector>
 
 namespace h3::nn {
 
@@ -36,6 +38,19 @@ struct GateF32 {
 
 void add_gated(Ctx& c, const GateF32& gate, Tensor<const float> delta);
 
+// A prepared Linear owns only metadata; caller's Ctx arena owns the snapshots.
+// It is valid on that Ctx's stream until its enclosing scope is rewound.
+struct PreparedLinearF32 {
+  linear::a16::PreparedWeight main;
+  struct Branch {
+    linear::a16::PreparedWeight down, up;
+    float scale = 0.f;
+  };
+  std::vector<Branch> branches;
+  int chunk_rows = 4096;
+  void forward(Ctx& c, Tensor<const float> x, Tensor<float> y) const;
+};
+
 struct Linear {
   linear::Weight w{};
   linear::Format format = linear::Format::bf16;
@@ -53,6 +68,7 @@ struct Linear {
     forward(c, x, y, hooks);
     return y;
   }
+  PreparedLinearF32 prepare_f32(Ctx& c) const;
   void forward(Ctx& c, Tensor<const float> x, Tensor<float> y) const;
   void add_to(Ctx& c, Tensor<const float> x, const GateF32& gate) const;
 

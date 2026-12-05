@@ -76,3 +76,8 @@
 
 - A16 FP32 Linear/Mlp、分段gate与residual、原输入域两次A16低秩乘法；H256 rank4分支160输出及宽范围MLP 224输出逐项通过，原A16回归通过。ptxas 10入口零spill，perf-lint 0违规。[实现](features/I02.4-epilogue.md)、[实测](benchmarks/2026-12-05-I02.4-epilogue.md)。
 - I02.5–I02.6及20项一级任务待完成；完整模型、真实LoRA文件、其他rank/激活与现代GPU运行尚未验。下一步I02.5。
+
+## 2026-12-05 — I02.5: prepared weights and bounded token chunks
+
+- 统一A16 prepare/run，显式arena快照保存half codes/scale/bias/exponents；Linear、MLP、LoRA跨分块复用，delta及中间激活按chunk分配。QKV M1025/256全部22041600输出一致；临时预算减少8271616 B，分块延迟增加，warm复用延迟实测。原始权重变更隔离、重新准备、错误stream拒绝、rank1/3/4及MLP尾块通过，ptxas零spill、perf-lint 0。[实现](features/I02.5-prepared-chunks.md)、[实测](benchmarks/2026-12-05-I02.5-prepared-chunks.md)。
+- 快照由调用者持有和失效；不引入全局缓存、跨stream共享或全模型常驻half副本。I08/I11自动预算/预取/融合待实施；I02.6真实权重验收待完成。

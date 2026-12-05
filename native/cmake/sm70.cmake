@@ -20,6 +20,7 @@ if(H3_TESTS)
     tests/l0/kernels_dense_gemm.cu
     tests/l0/nn_linear_a16.cu
     tests/l0/nn_a16_epilogue.cu
+    tests/l0/nn_a16_chunk.cu
   )
   foreach(file IN LISTS h3_sm70_tests)
     get_filename_component(name ${file} NAME_WE)

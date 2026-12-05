@@ -1,85 +1,126 @@
 #include "nn/linear.h"
-#include "kernels/linear/a16.h"
 
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 
 namespace h3::nn {
 namespace {
 
-void validate_branches(const Linear& lin, const Ctx& c) {
-  for (const auto& f : lin.branch) {
-    if (f.rank <= 0 || f.scale == 0.f) continue;
-    if (f.out_rows != lin.out_features() || !std::isfinite(f.scale) ||
-        (!c.is_measuring() && (!f.a || !f.b)))
-      throw std::invalid_argument("Linear FP32 forward: invalid LoRA factors");
-  }
-}
-
-void add_branches(const Linear& lin, Ctx& c, Tensor<const float> x, Tensor<float> y) {
-  for (const auto& f : lin.branch) {
-    if (f.rank <= 0 || f.scale == 0.f) continue;
-    auto branch_scope = c.scope();
-    auto mid = c.alloc<float>(x.rows, f.rank);
-    auto delta = c.alloc<float>(x.rows, y.cols);
-    {
-      auto tmp = c.scope();
-      linear::a16::multiply(c.scratch, {.x=x.data,.y=mid.data,.rows=x.rows,
-          .w={.codes=const_cast<__nv_bfloat16*>(f.a),.rows=f.rank,.cols=x.cols}}, c.stream);
-    }
-    {
-      auto tmp = c.scope();
-      linear::a16::multiply(c.scratch, {.x=mid.data,.y=delta.data,.rows=x.rows,
-          .w={.codes=const_cast<__nv_bfloat16*>(f.b),.rows=y.cols,.cols=f.rank}}, c.stream);
-    }
-    if (!c.is_measuring())
-      linear::a16::add({.dst=y.data,.src=delta.data,.rows=y.rows,.cols=y.cols,.factor=f.scale},c.stream);
-  }
-}
-
-}
-
-void Linear::forward(Ctx& c, Tensor<const float> x, Tensor<float> y) const {
-  if (x.rows < 0 || x.rows != y.rows || x.cols != in_features() || y.cols != out_features())
+void validate_io(const Ctx& c, Tensor<const float> x, int in, Tensor<float> y, int out) {
+  if (x.rows < 0 || x.rows != y.rows || x.cols != in || y.cols != out || in <= 0 || out <= 0)
     throw std::invalid_argument("Linear FP32 forward: shape mismatch");
+  if (x.rows > 0 && !c.is_measuring() && (!x.data || !y.data || overlaps(x.data,x.bytes(),y.data,y.bytes())))
+    throw std::invalid_argument("Linear FP32 forward: null or overlapping input and output");
+}
+
+void validate_gate(const Ctx& c, const GateF32& gate, int rows, int cols) {
+  if (gate.h.cols != cols || gate.begin < 0 || gate.begin > gate.h.rows ||
+      rows < 0 || rows > gate.h.rows - gate.begin ||
+      gate.count < 0 || (gate.count > 0 && (!gate.ranges || !gate.scale || gate.stride < cols)) ||
+      (gate.count == 0 && gate.ranges))
+    throw std::invalid_argument("add_gated FP32: shape or gate mismatch");
+  if (rows > 0 && !c.is_measuring() && !gate.h.data)
+    throw std::invalid_argument("add_gated FP32: null residual");
+}
+
+}
+
+PreparedLinearF32 Linear::prepare_f32(Ctx& c) const {
   if ((format != linear::Format::bf16 && format != linear::Format::int8) ||
-      path != linear::Path::base || c.tap.active())
-    throw std::invalid_argument("Linear FP32 forward: unsupported format, path or tap");
-  if (x.rows == 0) return;
-  if (!c.is_measuring() && overlaps(x.data,x.bytes(),y.data,y.bytes()))
-    throw std::invalid_argument("Linear FP32 forward: overlapping input and output");
-  validate_branches(*this,c);
+      path != linear::Path::base || c.tap.active() || chunk_rows <= 0)
+    throw std::invalid_argument("Linear FP32: unsupported format, path, tap or chunk size");
+  for (const auto& f : branch) {
+    if (f.rank <= 0 || f.scale == 0.f) continue;
+    if (f.out_rows != out_features() || !std::isfinite(f.scale) ||
+        (!c.is_measuring() && (!f.a || !f.b)))
+      throw std::invalid_argument("Linear FP32: invalid LoRA factors");
+  }
   linear::Weight weight = w;
   if (format == linear::Format::int8) {
     if (weight.hadamard != 0 && weight.hadamard != 256)
-      throw std::invalid_argument("Linear FP32 forward: invalid INT8 ConvRot");
+      throw std::invalid_argument("Linear FP32: invalid INT8 ConvRot");
     weight.hadamard = 256;
   }
-  {
-    auto scope = c.scope();
-    linear::a16::multiply(c.scratch, {.x=x.data,.y=y.data,.rows=x.rows,.w=weight,
-        .w_type=format == linear::Format::int8 ? CUDA_R_8I : CUDA_R_16BF},c.stream);
+  PreparedLinearF32 out;
+  out.chunk_rows = chunk_rows;
+  out.branches.reserve(branch.size());
+  out.main = linear::a16::prepare_weight(c.scratch,weight,
+        format == linear::Format::int8 ? CUDA_R_8I : CUDA_R_16BF,c.stream);
+  for (const auto& f : branch) {
+    if (f.rank <= 0 || f.scale == 0.f) continue;
+    const auto down = linear::a16::prepare_weight(c.scratch,
+        {.codes=const_cast<__nv_bfloat16*>(f.a),.rows=f.rank,.cols=in_features()},CUDA_R_16BF,c.stream);
+    const auto up = linear::a16::prepare_weight(c.scratch,
+        {.codes=const_cast<__nv_bfloat16*>(f.b),.rows=out_features(),.cols=f.rank},CUDA_R_16BF,c.stream);
+    out.branches.push_back({down,up,f.scale});
   }
-  add_branches(*this,c,x,y);
+  return out;
+}
+
+void PreparedLinearF32::forward(Ctx& c, Tensor<const float> x, Tensor<float> y) const {
+  validate_io(c,x,main.cols,y,main.rows);
+  if (chunk_rows <= 0 || c.tap.active()) throw std::invalid_argument("prepared Linear FP32: invalid chunk/tap");
+  for (int row = 0; row < x.rows;) {
+    const int m = std::min(chunk_rows,x.rows-row);
+    const auto src = x.slice(row,m);
+    const auto dst = y.slice(row,m);
+    {
+      auto scope = c.scope();
+      linear::a16::multiply(c.scratch,main,{.x=src.data,.y=dst.data,.rows=m,.chunk_rows=chunk_rows},c.stream);
+    }
+    for (const auto& f : branches) {
+      auto branch_scope = c.scope();
+      auto mid = c.alloc<float>(m,f.down.rows);
+      auto delta = c.alloc<float>(m,main.rows);
+      {
+        auto scope = c.scope();
+        linear::a16::multiply(c.scratch,f.down,{.x=src.data,.y=mid.data,.rows=m,.chunk_rows=chunk_rows},c.stream);
+      }
+      {
+        auto scope = c.scope();
+        linear::a16::multiply(c.scratch,f.up,{.x=mid.data,.y=delta.data,.rows=m,.chunk_rows=chunk_rows},c.stream);
+      }
+      if (!c.is_measuring())
+        linear::a16::add({.dst=dst.data,.src=delta.data,.rows=m,.cols=main.rows,.factor=f.scale},c.stream);
+    }
+    row += m;
+  }
+}
+
+void Linear::forward(Ctx& c, Tensor<const float> x, Tensor<float> y) const {
+  validate_io(c,x,in_features(),y,out_features());
+  if (x.rows == 0) return;
+  auto scope = c.scope();
+  prepare_f32(c).forward(c,x,y);
 }
 
 void add_gated(Ctx& c, const GateF32& gate, Tensor<const float> delta) {
-  if (gate.h.cols != delta.cols || gate.begin < 0 || gate.begin > gate.h.rows ||
-      delta.rows < 0 || delta.rows > gate.h.rows - gate.begin ||
-      gate.count < 0 || (gate.count > 0 && (!gate.ranges || !gate.scale || gate.stride < delta.cols)) ||
-      (gate.count == 0 && gate.ranges))
-    throw std::invalid_argument("add_gated FP32: shape or gate mismatch");
+  validate_gate(c,gate,delta.rows,delta.cols);
   if (delta.empty() || c.is_measuring()) return;
-  if (!gate.h.data || !delta.data) throw std::invalid_argument("add_gated FP32: null operand");
+  if (!delta.data) throw std::invalid_argument("add_gated FP32: null delta");
   linear::a16::add({.dst=gate.h.row(gate.begin),.src=delta.data,.rows=delta.rows,.cols=delta.cols,
       .table=gate.scale,.stride=gate.stride,.ranges=gate.ranges,.count=gate.count,.begin=gate.begin},c.stream);
 }
 
 void Linear::add_to(Ctx& c, Tensor<const float> x, const GateF32& gate) const {
+  if (x.cols != in_features() || x.rows < 0) throw std::invalid_argument("Linear FP32 add_to: shape mismatch");
+  validate_gate(c,gate,x.rows,out_features());
+  if (x.rows == 0) return;
+  if (!c.is_measuring() && (!x.data || overlaps(x.data,x.bytes(),gate.h.row(gate.begin),std::size_t(x.rows)*out_features()*sizeof(float))))
+    throw std::invalid_argument("Linear FP32 add_to: null or overlapping residual input");
   auto scope = c.scope();
-  auto delta = c.alloc<float>(x.rows,out_features());
-  forward(c,x,delta);
-  add_gated(c,gate,delta);
+  const auto prepared = prepare_f32(c);
+  for (int row = 0; row < x.rows;) {
+    const int m = std::min(chunk_rows,x.rows-row);
+    auto chunk = c.scope();
+    auto delta = c.alloc<float>(m,out_features());
+    prepared.forward(c,x.slice(row,m),delta);
+    auto g = gate;
+    g.begin += row;
+    add_gated(c,g,delta);
+    row += m;
+  }
 }
 
 }
