@@ -12,6 +12,7 @@
 | R12 | 8 个实际 checkpoint 的结构和元数据初步核对 | COMPATIBILITY.md |
 | R14 | 独立 WMMA/GEMM、六卡 VMM、fmt C++20 实测 | benchmarks/2026-12-05-sm70-baseline.md |
 | R17/R18 | 外部参考项目清点与关键实现审计 | 本机 research/；目标代码复用前固定来源和许可 |
+| R11V | 三个Volta Attention参考后端独立实编实测；Mask/LSE/stride能力与限制 | [报告](benchmarks/2026-12-05-R11V-attention.md) |
 | CPU references | H256/NVFP4 数学及 Ulysses 1/2/4/6、Ring LSE 合同 | benchmarks/probes/ |
 
 ## 已完成实施任务
@@ -21,7 +22,7 @@
 | I01 | VERIFIED：SM70 foundation，六个子任务全部完成，M1达成（非完整推理） | [最终验收](features/I01.6-regression.md) |
 | I02 | VERIFIED：六子任务完成；原生A16与真实Ref2VA 200投影/8个大矩阵验收 | [最终验收](features/I02.6-real-ref2va.md) |
 
-## 剩余任务（19 项）
+## 剩余任务（18 项）
 
 以下各项当前均为未完成。验收条件须细化为可复现测试，完成时更新 FEATURES 与 CHANGELOG。不能以编译单元成功或独立 probe 通过代替引擎验收。
 
@@ -29,11 +30,10 @@
 |---|---|---|---|---|
 | R07 | P0 | 核对旧 h3test 路径/软链接与当前工具链 | R01 | 只读确认真实路径及可复用构建，避免盲跑脚本 |
 | R10V | P0 | NVFP4 HMMA/TurboMind 真实大矩阵复验 | R10,R14 | GPU正确性、依赖编译、吞吐、显存、许可 |
-| R11V | P0 | Volta Attention 独立编译及mask/LSE | R11,R14 | dense生产shape实测、mask与LSE支持清单 |
 | R12V | P0/P1 | 真实tensor数据、完整loader与量化格式补充验证 | R12 | Ref2VA主DiT 200个W8A16及Qwen packed INT4 350个投影已验（I02.6/I03.6）；余完整loader、Video FP16/INT8、Audio完整schema与LoRA；按需INT4/NVFP4真实权重与codec，保留原文件 |
 | R13 | P0 | 本地 Raylight 四+二并行及数值调用链 | R03 | 逐阶段标注 token/模态/时间/精度/collective，确定可移植算法 |
 | I03 | P0 | 低比特A16实现完成；仅余真实native/FP8验收（BLOCKED） | R10,R12,I02 | 补充实际校准native INT4/SVDQuant、NVFP4、FP8文件并独立逐投影验证；Qwen 350/350及合成已验 |
-| I04 | P0 | SM70 dense Attention、Norm、RoPE、MLP | R11,I02 | 真实 H3 shape/mask/LSE/溢出测试通过 |
+| I04 | P0 | SM70 dense Attention、Norm、RoPE、MLP | R11V,I02 | 真实 H3 shape/mask/LSE/溢出测试通过 |
 | I05 | P1 | 单 Block 与最小端到端 H3 | I02,I04 | 逐层对照及小尺寸真实输出；单卡容量不足用明确 streaming |
 | I06 | P1 | Qwen3-VL、Image/Video/Audio VAE 与 PPC codec | I01,I05 | 逐组件验证，原帧和媒体对照、音画正确 |
 | R15 | P1 | NCCL P2P/All-to-All/AllGather 实测 | R07 | 组内/跨组吞吐、时延、rank绑定与失败行为 |
@@ -87,6 +87,19 @@ I03 细化为六个独立子任务（不增加一级任务总数）。
 | I03.5 | **完成**：Smooth Scale、SVDQuant与LoRA | 6组实机、精确布局/fold、rank32/64/0、外部rank3、gate/快照/分块；[记录](features/I03.5-svd-a16.md) |
 | I03.6 | **已验可用数据；BLOCKED**：缺独立native/FP8真实权重 | Qwen 350/350、44800抽样、14生产shape HMMA、干净构建16通过/2跳过；[记录](features/I03.6-real-qwen-int4.md)。仍需真实校准native INT4/SVDQuant、NVFP4与FP8文件 |
 
+## I04 — SM70 dense attention and FP32 model primitives
+
+I04 细化六子任务。I03真实低比特文件缺失不阻塞本路线。R11V已实测三个参考后端；生产采用无外部运行时依赖的 native WMMA/online softmax 实现，参考后端只作为性能/能力基线。
+
+| ID | 内容 | 验收 |
+|---|---|---|
+| I04.1 | 原生D128 dense attention | FP16 Q/K/V、FP32 QK/PV和online softmax、FP32 O；矩形长度及生产shape；零spill、不分配全score |
+| I04.2 | D64/D72/D128与GQA | FP16/FP32数值、独立stride、头比例、尾部D padding，长序列和宽范围数据 |
+| I04.3 | Mask、有效长度、segment、LSE | causal offset/valid lengths/row ranges、prefix及空key/全mask、FP32自然对数LSE、分片合并数学；不接受Spark/reuse |
+| I04.4 | FP32 RMSNorm/AdaNorm、QK Norm/RoPE | H3 interleaved QKV及原始旋转顺序，Q/K归一化、宽V动态缩放与FP32 O恢复，真实shape/边界 |
+| I04.5 | FP32 nn Attention/Linear/MLP集成 | Ctx measure/replay、dense plan guard、gate/residual和真实shape，不进入未实现稀疏/整模型路径 |
+| I04.6 | 真实Ref2VA投影接入、生产尺寸及回归 | 实际权重、合成activation独立参考；长序列耗时、显存预算、干净构建与SM86编译兼容；完整模型/生成I05 |
+
 ## 执行顺序
 
 I01 → I02（原 Ref2VA INT8 真实权重）→ I03 / I04 → I05 / I06 → I07 / I08 / I09 → I10 / I11 / I12 → I13。R07、R12V、R11V、R13、R15 等按依赖独立推进。不要等到高级融合/稀疏优化才建立基础正确性。
@@ -112,7 +125,7 @@ I01 → I02（原 Ref2VA INT8 真实权重）→ I03 / I04 → I05 / I06 → I07
 
 ## 当前下一步
 
-I03.1–I03.5完成；I03.6现有数据全验，剩独立真实native INT4/SVDQuant、NVFP4及FP8 checkpoint验收阻塞，I03仍计入19项。可补权重后收尾；否则建议R11V/I04（不依赖上述缺失权重）。
+R11V已完成，18项一级剩余任务。下一步 I04.1 原生D128 dense attention；I04.1–I04.6待完成。I03.6真实native/FP8权重验收仍阻塞，但不影响I04。
 
 ## 任务完成记录约定
 

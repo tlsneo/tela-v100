@@ -116,3 +116,8 @@
 
 - 350/350实际Qwen packed H256 W4投影、44800抽样输出通过FP64原域对照，最大layer相对L2 0.00060948516；14大矩阵HMMA、warm/cold实测。干净SM70 59步，16通过/2原fixture跳过/0失败，两个真实checkpoint L1及全部9 L0通过；SM86相关11对象检查（6重编）、30入口零spill、lint0。[验收](features/I03.6-real-qwen-int4.md)、[性能](benchmarks/2026-12-05-I03.6-qwen-int4.md)、[逐投影CSV](benchmarks/2026-12-05-I03.6-qwen-int4.csv)。
 - I03计算实现完成，真实native INT4/SVDQuant、NVFP4、FP8 checkpoint缺失使I03.6完整验收仍BLOCKED；不将合成数据标为真实权重。M2部分验收，19项一级任务。推荐补对应文件或推进独立R11V/I04。未运行完整模型/真实生成/现代GPU。
+
+## 2026-12-05 — R11V: independent Volta attention backends
+
+- 本机原GGML CUTLASS、FlashInfer及独立FA CUTLASS头文件实际CUDA12.4/SM70编译运行，13组FP64对照通过；D128 4096×56头与16384×14头三方同条件实测，FA另验证不等长GQA、D64/D72、causal bottom-right及FP32 LSE。GGML wrapper无LSE/mask；FlashInfer与FA有spill，未采纳为生产依赖。[报告](benchmarks/2026-12-05-R11V-attention.md)。
+- R11V完成，18项一级任务；I04.1–6待完成，选择自主native WMMA在线softmax基线，保留参考性能数据，不宣称Spark/完整推理已支持。

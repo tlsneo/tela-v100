@@ -11,7 +11,7 @@
 | I01 | POWER9 / CUDA12.4 SM70 构建与 capability | VERIFIED | 六子任务全部完成；限当前foundation库、GEMM、内存/设备及适用测试。见 [最终验收](features/I01.6-regression.md)；完整推理、现代GPU运行仍未支持/未验 |
 | I02 | W16A16 / W8A16 | VERIFIED | 六子任务完成：FP32输出、H256、LoRA/Gate/SwiGLU、分块与显式权重快照；真实Ref2VA 200/200投影、8/8大矩阵HMMA，见[最终验收](features/I02.6-real-ref2va.md)。限Linear/MLP计算层，不代表完整loader、DiT block或模型推理 |
 | I03 | W4A16 / NVFP4 / FP8 / SVDQuant | IMPLEMENTED | I03.1 [合同](features/I03.1-codec-contract.md)、I03.2 [INT4](features/I03.2-int4-a16.md)、I03.3 [NVFP4](features/I03.3-nvfp4-a16.md)、I03.4 [FP8](features/I03.4-fp8-a16.md)、I03.5 [Smooth/SVD](features/I03.5-svd-a16.md) 已验；[I03.6](features/I03.6-real-qwen-int4.md) Qwen350/350、14生产shape、全量回归通过；独立native INT4/SVDQuant、NVFP4、FP8真实权重验收 BLOCKED，完整推理未实现 |
-| I04 | Volta Dense Attention | PLANNED | D128、FP16 QKV、FP32 stats、Norm/RoPE、有效长度、可选 LSE |
+| I04 | Volta Dense Attention | IN_PROGRESS | R11V三个参考后端已独立实测；I04.1–I04.6生产实现待完成，D64/72/128、FP16 QKV、FP32 stats/O、Norm/RoPE、mask/LSE |
 | I05 | 标准 H3 DiT | PLANNED | 单 Block、固定 seed、真实最小生成及逐层对照 |
 | I06 | 完整编码与媒体解码 | PLANNED | Qwen 文本/视觉 GQA/D72；Image/Video/Audio VAE、D64/DWD、PPC 编码 |
 | I07 | NCCL / Ulysses4 | PLANNED | 原生 C++ 通信与 local token；4+2 基线 |
@@ -34,6 +34,7 @@ I01、I02 已按 foundation 和 A16 Linear/MLP 范围 VERIFIED；I03–I13 尚�
 | fmt 12.1.0 / nvcc C++20 | PROBE | 原独立8种格式通过；后续 I01.2 已接入、17个源文件/调用方编译及10项格式断言通过（见实施记录） |
 | Volta WMMA | PROBE | 全 256 个结果正确，SASS 含 HMMA.884 |
 | cuBLAS / cuBLASLt FP16→FP32 | PROBE | 真实 H3 矩阵维度、合成输入、抽样数值及 GEMM 吞吐 |
+| Volta dense attention references | PROBE | 三个独立编译后端、实际生产shape、外部FA GQA/causal/FP32 LSE；[R11V](benchmarks/2026-12-05-R11V-attention.md)，非生产实现 |
 | VMM | PROBE | 6/6 设备本卡映射/读写/释放 |
 | GPU P2P 能力 | PROBE | 30/30 有向组合 capability=1；未测传输 |
 | Ulysses / Ring | PROBE | CPU 合成布局与 LSE 数学，未执行真实 NCCL |

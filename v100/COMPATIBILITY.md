@@ -70,3 +70,5 @@ I01.6 更新：I01 foundation已完成，修复core_io脏页导致的冷缓存�
 I03.1 更新：Qwen3-VL 原packed INT4 350/350 元数据、形状和实际scale检查通过；所有scale在0.00018745601119007915–0.17127051949501038之间。该格式不等于Tela native signed groupwise Walsh INT4或Qwen W4G32。未在已检查本机权重中找到native SVDQuant、NVFP4或FP8独立checkpoint。具体支持边界见 [I03.1格式合同](features/I03.1-codec-contract.md)。
 
 I03.6 更新：实际Qwen packed INT4 350/350投影FP64抽样通过，14生产shape实测Lt HMMA；native INT4/SVDQuant/NVFP4/FP8软件计算与合成SVD已验，缺对应真实文件，完整验收保留阻塞。参见 [I03.6](features/I03.6-real-qwen-int4.md)。
+
+R11V 更新：本机 GGML CUTLASS/FlashInfer D128 与外部 FA CUTLASS 头文件均实际 SM70 编译运行；FA 验证 D64/72/128、GQA、矩形与 bottom-right causal、FP32 LSE。原 GGML wrappers 无 mask/LSE，外部 FA/FlashInfer 有寄存器 spill；不采用整个依赖框架。见 [实测](benchmarks/2026-12-05-R11V-attention.md)，I04 原生实现待完成。
