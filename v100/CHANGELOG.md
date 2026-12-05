@@ -66,3 +66,8 @@
 
 - INT8码值精确转half、FP32 dot后恢复每输出行scale、加bias；三组GPU实测与W16回归通过，ptxas零spill，perf-lint 0违规。[实现](features/I02.2-w8a16.md)、[实测](benchmarks/2026-12-05-I02.2-w8a16.md)。
 - H256尚未启用，真实H3加载/执行不能使用普通INT8路径。I02.3–I02.6 待完成，下一步I02.3。
+
+## 2026-12-05 — I02.3: H256 and wide-range activation
+
+- 复用 Tela H256，FP32先缩放/旋转后一次转half；原 INT8 Weight 的FP32 forward接入。65536基向量单元逐项一致，NaN/Inf与invalid scale隔离、非法宽度及3组H256通过，原7组回归通过。ptxas 8入口零spill，perf-lint 0违规。[实现](features/I02.3-h256.md)、[实测](benchmarks/2026-12-05-I02.3-h256.md)。
+- I02.4–I02.6仍待完成，20项一级任务；真实模型、LoRA、分块和GPU完整推理未验。
