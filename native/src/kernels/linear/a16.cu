@@ -61,6 +61,22 @@ struct Fp4Rows {
   }
 };
 
+template<Encoding E>
+struct Fp8Rows {
+  const std::uint8_t* codes;
+  int cols;
+  __device__ float operator()(int row, int col) const {
+    const unsigned code = codes[std::size_t(row) * cols + col];
+    if constexpr (E == Encoding::fp8_e4m3) return nvfp4::decode_e4m3(std::uint8_t(code));
+    const unsigned exp = (code >> 2) & 31, mant = code & 3;
+    float mag;
+    if (exp == 31) mag = mant ? CUDART_NAN_F : CUDART_INF_F;
+    else if (exp == 0) mag = ldexpf(float(mant), -16);
+    else mag = nvfp4::bits_to_float(((exp + 112u) << 23) | (mant << 21));
+    return code & 128 ? -mag : mag;
+  }
+};
+
 template<class Load, Rotation Rot>
 __global__ void prepare_rows(Load load, __half* dst, int* exponents, int rows, int cols) {
   __shared__ float maxima[k_threads];
@@ -222,11 +238,14 @@ Encoding encoding_of(cudaDataType type) {
     case CUDA_R_16F: return Encoding::f16;
     case CUDA_R_16BF: return Encoding::bf16;
     case CUDA_R_8I: return Encoding::i8;
+    case CUDA_R_8F_E4M3: return Encoding::fp8_e4m3;
+    case CUDA_R_8F_E5M2: return Encoding::fp8_e5m2;
     default: throw std::invalid_argument("a16: unsupported weight type");
   }
 }
 
 bool integer_rows(Encoding encoding) { return encoding == Encoding::i8 || encoding == Encoding::convrot_i4; }
+bool fp8_rows(Encoding encoding) { return encoding == Encoding::fp8_e4m3 || encoding == Encoding::fp8_e5m2; }
 
 Rotation validate_weight(const Weight& w, Encoding encoding, bool execute) {
   if (w.rows <= 0 || w.cols <= 0 ||
@@ -249,14 +268,14 @@ Rotation validate_weight(const Weight& w, Encoding encoding, bool execute) {
       throw std::invalid_argument("a16: invalid groupwise INT4 layout");
     return static_cast<Rotation>(w.group_size);
   }
-  if (w.w_scale || w.group_size || (!integer_rows(encoding) && w.scale) ||
+  if (w.w_scale || w.group_size || (!integer_rows(encoding) && !fp8_rows(encoding) && w.scale) ||
       (execute && integer_rows(encoding) && !w.scale))
     throw std::invalid_argument("a16: invalid per-output scale layout");
   if (encoding == Encoding::convrot_i4 && w.hadamard != 256)
     throw std::invalid_argument("a16: packed ConvRot INT4 requires explicit H256");
   if (w.hadamard != 0 && (!integer_rows(encoding) || w.hadamard != 256 || w.cols % 256))
     throw std::invalid_argument("a16: invalid H256");
-  if (encoding != Encoding::f16 && encoding != Encoding::bf16 && !integer_rows(encoding))
+  if (encoding != Encoding::f16 && encoding != Encoding::bf16 && !integer_rows(encoding) && !fp8_rows(encoding))
     throw std::invalid_argument("a16: unknown encoding");
   return w.hadamard ? Rotation::convrot256 : Rotation::none;
 }
@@ -277,10 +296,10 @@ PreparedWeight prepare_weight(Bump& storage, const Weight& w, Encoding encoding,
   const auto count = std::size_t(w.rows) * w.cols;
   auto* codes = storage.alloc<__half>(count);
   auto* exponents = integer ? nullptr : storage.alloc<int>(w.rows);
-  const int scale_count = integer ? w.rows : (encoding == Encoding::nvfp4 ? 1 : 0);
+  const int scale_count = (integer || fp8_rows(encoding)) ? w.rows : (encoding == Encoding::nvfp4 ? 1 : 0);
   auto* scale = scale_count ? storage.alloc<float>(scale_count) : nullptr;
   auto* bias = storage.alloc<__nv_bfloat16>(w.rows);
-  PreparedWeight out{.codes=codes,.exponents=exponents,.scale=scale,.bias=w.bias ? bias : nullptr,
+  PreparedWeight out{.codes=codes,.exponents=exponents,.scale=w.scale ? scale : nullptr,.bias=w.bias ? bias : nullptr,
                      .rows=w.rows,.cols=w.cols,.rotation=rotation,.encoding=encoding,.stream=stream};
   if (!storage.base) return out;
   CUDA_CHECK(cudaGetDevice(&out.device));
@@ -297,11 +316,17 @@ PreparedWeight prepare_weight(Bump& storage, const Weight& w, Encoding encoding,
   } else if (encoding == Encoding::nvfp4) {
     prepare<Rotation::none>(Fp4Rows{static_cast<const std::uint8_t*>(w.codes),w.block_scale,w.cols,
                                     nvfp4::scale_row_stride(w.rows)},codes,exponents,w.rows,w.cols,stream);
+  } else if (fp8_rows(encoding)) {
+    const auto* src = static_cast<const std::uint8_t*>(w.codes);
+    if (encoding == Encoding::fp8_e4m3)
+      prepare<Rotation::none>(Fp8Rows<Encoding::fp8_e4m3>{src,w.cols},codes,exponents,w.rows,w.cols,stream);
+    else
+      prepare<Rotation::none>(Fp8Rows<Encoding::fp8_e5m2>{src,w.cols},codes,exponents,w.rows,w.cols,stream);
   } else {
     prepare_input(w.codes,encoding == Encoding::f16 ? CUDA_R_16F : CUDA_R_16BF,Rotation::none,
                   codes,exponents,w.rows,w.cols,stream);
   }
-  if (scale_count)
+  if (scale_count && w.scale)
     CUDA_CHECK(cudaMemcpyAsync(scale,w.scale,std::size_t(scale_count)*sizeof(float),cudaMemcpyDeviceToDevice,stream));
   if (w.bias)
     CUDA_CHECK(cudaMemcpyAsync(bias,w.bias,std::size_t(w.rows)*sizeof(*bias),cudaMemcpyDeviceToDevice,stream));

@@ -101,3 +101,8 @@
 
 - 复用Tela E2M1/UE4M3解码、runtime packed K64/N4尺度及H16；全局FP32 s2保留到输出恢复，decoded half快照不含s2。2032有效码值组合精确，非法scale隔离，K16/K528与N33/129尾部，生产QKV通过，旧INT4回归；ptxas 25入口零spill。[实现](features/I03.3-nvfp4-a16.md)、[实测](benchmarks/2026-12-05-I03.3-nvfp4-a16.md)。
 - 仅本机native布局合成测试，外部swizzled/GGML不兼容；独立NVFP4 checkpoint未找到，SVD/smooth待I03.5，真实权重验收待I03.6；R10V专用HMMA/TurboMind候选不关闭。
+
+## 2026-12-05 — I03.4: FP8 software decode A16
+
+- 明确E4M3FN/E5M2编码，复用A16 half snapshot/FP32恢复，可选每输出行FP32 scale。全512编码、502有限码的8032输出精确，10非有限码按既有NaN合同隔离；H3 QKV/out生产shape HMMA，全部先前低比特测试通过。[实现](features/I03.4-fp8-a16.md)、[实测](benchmarks/2026-12-05-I03.4-fp8-a16.md)。
+- 低层A16显式dtype接口，未新增现代Format/CLI或完整FP8 loader，不隐式支持MXFP8；真实FP8 checkpoint未找到。I03.5–I03.6剩余。

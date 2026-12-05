@@ -5,7 +5,7 @@
 
 namespace h3::linear::a16 {
 
-enum class Encoding : std::uint8_t { f16, bf16, i8, convrot_i4, group_i4, nvfp4 };
+enum class Encoding : std::uint8_t { f16, bf16, i8, convrot_i4, group_i4, nvfp4, fp8_e4m3, fp8_e5m2 };
 enum class Rotation : int { none = 0, convrot256 = -256, walsh16 = 16, walsh64 = 64, walsh128 = 128, walsh256 = 256 };
 
 struct Args {
