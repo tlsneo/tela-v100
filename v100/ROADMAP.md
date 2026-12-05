@@ -19,8 +19,9 @@
 | ID | 结果 | 证据 |
 |---|---|---|
 | I01 | VERIFIED：SM70 foundation，六个子任务全部完成，M1达成（非完整推理） | [最终验收](features/I01.6-regression.md) |
+| I02 | VERIFIED：六子任务完成；原生A16与真实Ref2VA 200投影/8个大矩阵验收 | [最终验收](features/I02.6-real-ref2va.md) |
 
-## 剩余任务（20 项）
+## 剩余任务（19 项）
 
 以下各项当前均为未完成。验收条件须细化为可复现测试，完成时更新 FEATURES 与 CHANGELOG。不能以编译单元成功或独立 probe 通过代替引擎验收。
 
@@ -29,9 +30,8 @@
 | R07 | P0 | 核对旧 h3test 路径/软链接与当前工具链 | R01 | 只读确认真实路径及可复用构建，避免盲跑脚本 |
 | R10V | P0 | NVFP4 HMMA/TurboMind 真实大矩阵复验 | R10,R14 | GPU正确性、依赖编译、吞吐、显存、许可 |
 | R11V | P0 | Volta Attention 独立编译及mask/LSE | R11,R14 | dense生产shape实测、mask与LSE支持清单 |
-| R12V | P0/P1 | 真实tensor数据、完整loader与量化格式补充验证 | R12 | W8A16真实scale/逐层数值；Qwen packed INT4、Video FP16/INT8、Audio完整schema与LoRA；按需INT4/NVFP4真实权重与codec，保留原文件 |
+| R12V | P0/P1 | 真实tensor数据、完整loader与量化格式补充验证 | R12 | Ref2VA主DiT 200个W8A16投影已验（I02.6）；余完整loader、Qwen packed INT4、Video FP16/INT8、Audio完整schema与LoRA；按需INT4/NVFP4真实权重与codec，保留原文件 |
 | R13 | P0 | 本地 Raylight 四+二并行及数值调用链 | R03 | 逐阶段标注 token/模态/时间/精度/collective，确定可移植算法 |
-| I02 | P0 | W16A16/W8A16 + FP32 epilogue | R08,R12,I01 | 与真实/合成 reference 对照，实际 TC 证据 |
 | I03 | P0 | INT4、NVFP4、FP8 解码与 SVD/Hadamard | R10,R12,I02 | 不改 checkpoint 语义、完整/变换域一致性 |
 | I04 | P0 | SM70 dense Attention、Norm、RoPE、MLP | R11,I02 | 真实 H3 shape/mask/LSE/溢出测试通过 |
 | I05 | P1 | 单 Block 与最小端到端 H3 | I02,I04 | 逐层对照及小尺寸真实输出；单卡容量不足用明确 streaming |
@@ -62,7 +62,7 @@ I01 是下列六个已完成子任务的父项，已从一级剩余任务中移�
 
 ## I02 — W16A16 / W8A16 implementation
 
-I02 当前实施中；以下子任务不重复计入20项一级任务。使用统一 A16 FP32 输出接口，保留旧 BF16/现代量化 API，完整模型仍由 I04–I06 接入。
+I02 六个子任务均已验收并完成；不再计入一级剩余任务。使用统一 A16 FP32 输出接口，保留旧 BF16/现代量化 API，完整模型仍由 I04–I06 接入。
 
 | ID | 内容 | 验收 |
 |---|---|---|
@@ -71,7 +71,7 @@ I02 当前实施中；以下子任务不重复计入20项一级任务。使用�
 | I02.3 | **完成**：H256 ConvRot、动态缩放、非有限值 | 65536基向量输出、宽范围与QKV实测；[记录](features/I02.3-h256.md) |
 | I02.4 | **完成**：FP32 epilogue、residual/gate/SwiGLU、LoRA | H256 rank4分支与分段gate、宽范围MLP逐项验；[记录](features/I02.4-epilogue.md) |
 | I02.5 | **完成**：分块执行、显式 prepared weight 复用 | QKV 1025/256分块全量一致、快照变更隔离、重准备及stream guard；[记录](features/I02.5-prepared-chunks.md) |
-| I02.6 | 真实 Ref2VA INT8 权重与生产 shape 验收 | 真实 scale/权重逐层抽样、性能与误差；完整 H3 block 待 I05 |
+| I02.6 | **完成**：真实 Ref2VA INT8 权重与生产 shape 验收 | 200/200投影、12800抽样输出、8/8大矩阵HMMA、干净构建13通过/2跳过；[记录](features/I02.6-real-ref2va.md)；完整Block待I05 |
 
 
 ## 执行顺序
@@ -99,7 +99,7 @@ I01 → I02（原 Ref2VA INT8 真实权重）→ I03 / I04 → I05 / I06 → I07
 
 ## 当前下一步
 
-I02.6：真实 Ref2VA INT8 权重逐层数值、生产 shape 性能与 Tensor Core 算法证据；I02.1–I02.5 已完成，20项一级任务不变。
+I03：保留原编码语义，逐个实现 INT4/NVFP4/FP8 codec、Smooth Scale/Hadamard/SVDQuant 与 A16 计算，针对实际权重先补齐 R12V/R10V 所需证据；I04 可按 R11V 独立推进。I02 已完成，剩余19项一级任务。M2 仍待 I03。
 
 ## 任务完成记录约定
 

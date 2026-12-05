@@ -13,10 +13,10 @@
 | 2026-12-05 | [I02.1 W16A16](2026-12-05-I02.1-w16a16.md) | 原生FP16/BF16→FP32、真实shape、合成数据 |
 | 2026-12-05 | [I02.2 plain W8A16](2026-12-05-I02.2-w8a16.md) | 普通INT8/FP32 scale、真实QKV shape，非H256 |
 | 2026-12-05 | [I02.3 H256](2026-12-05-I02.3-h256.md) | H256原域等价、宽范围与QKV合成实测 |
-
 | 2026-12-05 | [I02.4 FP32 epilogue](2026-12-05-I02.4-epilogue.md) | rank4 LoRA、分段gate与宽范围SwiGLU逐项正确性，无吞吐主张 |
-
 | 2026-12-05 | [I02.5 prepared chunks](2026-12-05-I02.5-prepared-chunks.md) | QKV M1025，chunk256尾块、显存预算与warm复用 |
+
+| 2026-12-05 | [I02.6 real Ref2VA](2026-12-05-I02.6-real-ref2va.md) | 50主Block/200 INT8投影/8大矩阵HMMA实测及干净回归；[逐投影CSV](2026-12-05-I02.6-real-ref2va.csv) |
 
 ## 比较规则
 

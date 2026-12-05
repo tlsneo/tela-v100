@@ -9,7 +9,7 @@
 | ID | 特性 | 状态 | 目标/限制 |
 |---|---|---|---|
 | I01 | POWER9 / CUDA12.4 SM70 构建与 capability | VERIFIED | 六子任务全部完成；限当前foundation库、GEMM、内存/设备及适用测试。见 [最终验收](features/I01.6-regression.md)；完整推理、现代GPU运行仍未支持/未验 |
-| I02 | W16A16 / W8A16 | IN_PROGRESS | I02.1–I02.5 已验：[W16](features/I02.1-w16a16.md)、[W8](features/I02.2-w8a16.md)、[H256](features/I02.3-h256.md)、[FP32 epilogue](features/I02.4-epilogue.md)、[prepared chunks](features/I02.5-prepared-chunks.md)；I02.6 待完成 |
+| I02 | W16A16 / W8A16 | VERIFIED | 六子任务完成：FP32输出、H256、LoRA/Gate/SwiGLU、分块与显式权重快照；真实Ref2VA 200/200投影、8/8大矩阵HMMA，见[最终验收](features/I02.6-real-ref2va.md)。限Linear/MLP计算层，不代表完整loader、DiT block或模型推理 |
 | I03 | W4A16 / NVFP4 / FP8 / SVDQuant | PLANNED | 原格式 codec、Smooth Scale、Hadamard、低秩及 LoRA 数学不丢失 |
 | I04 | Volta Dense Attention | PLANNED | D128、FP16 QKV、FP32 stats、Norm/RoPE、有效长度、可选 LSE |
 | I05 | 标准 H3 DiT | PLANNED | 单 Block、固定 seed、真实最小生成及逐层对照 |
@@ -22,7 +22,7 @@
 | I12 | 并行组件与模型变体 | PLANNED | Qwen/VAE 分片与时序边界、HyperFlow 低秩和双时间 |
 | I13 | 质量、性能与稳定性 | PLANNED | 冷/warm、同配置 1/2/4/6 卡、失败恢复及现代 GPU 回归 |
 
-I01 已按 SM70 foundation 范围 VERIFIED；I02–I13 尚未完成。不能将基础计算和资源测试等同完整推理支持。
+I01、I02 已按 foundation 和 A16 Linear/MLP 范围 VERIFIED；I03–I13 尚未完成。不能将基础计算和资源测试等同完整推理支持。
 
 完整子能力及候选技术见 [FEATURE_SCOPE.md](FEATURE_SCOPE.md)，按 F01–F08 分类并映射 I/R 任务。实现时依据具体能力 ID 更新本表和相应细节，不能把父任务完成自动等同其所有扩展/候选能力已通过。
 
@@ -37,7 +37,7 @@ I01 已按 SM70 foundation 范围 VERIFIED；I02–I13 尚未完成。不能将�
 | VMM | PROBE | 6/6 设备本卡映射/读写/释放 |
 | GPU P2P 能力 | PROBE | 30/30 有向组合 capability=1；未测传输 |
 | Ulysses / Ring | PROBE | CPU 合成布局与 LSE 数学，未执行真实 NCCL |
-| Ref2VA / Hybrid / Qwen INT8 checkpoint | PROBE | 结构/元数据检查通过；完整加载和生成未验 |
+| Ref2VA / Hybrid / Qwen INT8 checkpoint | PROBE | 结构/元数据检查通过；Ref2VA 主DiT INT8投影另在I02.6生产计算路径实测通过；完整加载和生成未验 |
 
 ## 后续每个特性的记录格式
 

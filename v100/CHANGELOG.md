@@ -81,3 +81,8 @@
 
 - 统一A16 prepare/run，显式arena快照保存half codes/scale/bias/exponents；Linear、MLP、LoRA跨分块复用，delta及中间激活按chunk分配。QKV M1025/256全部22041600输出一致；临时预算减少8271616 B，分块延迟增加，warm复用延迟实测。原始权重变更隔离、重新准备、错误stream拒绝、rank1/3/4及MLP尾块通过，ptxas零spill、perf-lint 0。[实现](features/I02.5-prepared-chunks.md)、[实测](benchmarks/2026-12-05-I02.5-prepared-chunks.md)。
 - 快照由调用者持有和失效；不引入全局缓存、跨stream共享或全模型常驻half副本。I08/I11自动预算/预取/融合待实施；I02.6真实权重验收待完成。
+
+## 2026-12-05 — I02.6: real Ref2VA checkpoint and I02 completion
+
+- 新增真实checkpoint L1，按原loader dtype/shape/scale/H256合同只读验证50主Block、200投影，FP64原域抽样12800个输出，最大单投影相对L2 0.000571790846、最大抽样行0.000825714338；8组生产shape全部HMMA算法标志，warm/cold实测及显存预算。[实现及验收](features/I02.6-real-ref2va.md)、[报告](benchmarks/2026-12-05-I02.6-real-ref2va.md)、[逐投影CSV](benchmarks/2026-12-05-I02.6-real-ref2va.csv)。
+- 全新SM70 53步，13测试通过/2缺fixture跳过/0失败；SM86相关9对象编译通过；ptxas 10入口零spill，perf-lint 0。I02六子任务完成，剩19项；M2待I03。合成activation+真实权重，不是完整Block或生成；HMMA为所执行Lt算法能力标志，不是硬件计数器。完整loader、实际LoRA文件、其他模型、现代运行及跨步缓存待对应任务。

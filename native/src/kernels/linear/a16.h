@@ -34,6 +34,7 @@ struct Run {
   int rows = 0;
   cudaDataType x_type = CUDA_R_32F;
   int chunk_rows = 4096;
+  std::uint64_t* numerical_impl_flags = nullptr; // Optional host intersection across all chunks.
 };
 
 PreparedWeight prepare_weight(Bump& storage, const Weight& w, cudaDataType type, cudaStream_t stream);

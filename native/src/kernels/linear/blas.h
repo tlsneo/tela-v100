@@ -32,6 +32,7 @@ struct DenseGemm {
   std::int64_t ldw = 0;
   bool trans_w = true;
   bool trans_x = false;
+  std::uint64_t* numerical_impl_flags = nullptr; // Optional host diagnostic for selected Lt algorithm.
 };
 
 bool try_dense_gemm(const DenseGemm& g, cudaStream_t stream);

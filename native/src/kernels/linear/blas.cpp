@@ -279,6 +279,14 @@ bool try_dense_gemm(const DenseGemm& g, cudaStream_t stream) {
   }
 
   if (!entry->found) return false;
+  if (g.numerical_impl_flags) {
+    std::uint64_t flags = 0;
+    std::size_t written = 0;
+    check_blas(cublasLtMatmulAlgoCapGetAttribute(&entry->algo,CUBLASLT_ALGO_CAP_NUMERICAL_IMPL_FLAGS,
+               &flags,sizeof(flags),&written),"ALGO_CAP_NUMERICAL_IMPL_FLAGS");
+    if (written != sizeof(flags)) throw std::runtime_error("dense_gemm: invalid numerical flags size");
+    *g.numerical_impl_flags = flags;
+  }
   if (g.bias != nullptr) {
     check_blas(cublasLtMatmulDescSetAttribute(entry->d.op, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &g.bias, sizeof(g.bias)),
                "BIAS_POINTER");

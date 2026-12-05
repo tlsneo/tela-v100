@@ -1,6 +1,6 @@
 # V100 detailed feature scope
 
-更新：2026-12-05。此清单细化 [FEATURES.md](FEATURES.md) 的13个实施任务，完整记录开发前确定的八大功能模块。它不增加新的一级任务，I01 foundation 已完成，20项剩余任务及依赖仍由 [ROADMAP.md](ROADMAP.md) 管理。F-ID 为稳定能力编号，关联 I/R 任务。具体已验证范围见 FEATURES、I01实施记录及 benchmarks；完整推理尚未支持，独立 probe 不能当成生产验收。
+更新：2026-12-05。此清单细化 [FEATURES.md](FEATURES.md) 的13个实施任务，完整记录开发前确定的八大功能模块。它不增加新的一级任务，I01 foundation 和 I02 A16 Linear/MLP 已完成，19项剩余任务及依赖仍由 [ROADMAP.md](ROADMAP.md) 管理。F-ID 为稳定能力编号，关联 I/R 任务。具体已验证范围见 FEATURES、I01实施记录及 benchmarks；完整推理尚未支持，独立 probe 不能当成生产验收。
 
 范围定义：**核心**＝目标版本应完成并验收的能力；**扩展**＝基础版本之后计划开发的模型或功能；**候选**＝需要正确性及性能实测决定是否采用的实现策略，不承诺全部采用。P0/P1/P2 与 ROADMAP 的实施先后保持一致。子能力的详细进度随所属任务更新；实现中如有范围变化须记录理由、影响和验收证据。
 
@@ -28,7 +28,7 @@
 | F02.07 | 分块解量化与 FP16 workspace 复用 | I02,I03,I08 | 核心 | 压缩权重常态存储，限制临时显存，不重复无谓解码 |
 | F02.08 | fused dequant GEMM、register decode、Wide-T MMA、TurboMind/CUTLASS 专用内核 | R10V,I11 | 候选 | 以实际 H3 大矩阵验证优于基础 cuBLAS 路径且许可/依赖可控 |
 
-cuBLAS/cuBLASLt 已有独立 FP16→FP32 基线；正式 Linear 后端未实现。融合内核不得以小批 LLM decode 性能替代 H3 大矩阵实测。
+I02 已实现并验收 A16 Linear/MLP（F02.01/.02、F02.04/.05/.06/.07 的 I02 范围），真实 Ref2VA 主 DiT 200 个 INT8 投影全部通过抽样对照，8 个生产 shape 所选 Lt 算法带 HMMA 标志；[最终验收](features/I02.6-real-ref2va.md)。INT4/NVFP4/FP8、SVDQuant、完整Block、跨步缓存/预取仍分别由 I03/I04/I05/I08/I11 实现。融合内核不得以小批 LLM decode 性能替代 H3 大矩阵实测。
 
 ## F03 — Volta Attention
 

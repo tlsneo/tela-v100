@@ -203,6 +203,7 @@ void multiply(Bump& scratch, const PreparedWeight& w, const Run& a, cudaStream_t
   const std::size_t elem = a.x_type == CUDA_R_32F ? 4 : 2;
   if (overlaps(a.x,std::size_t(a.rows)*k*elem,a.y,std::size_t(a.rows)*n*sizeof(float)))
     throw std::invalid_argument("a16: overlapping input and output");
+  std::uint64_t all_flags = ~std::uint64_t(0);
   for (int row = 0; row < a.rows;) {
     const int m = std::min(chunk, a.rows - row);
     const auto* src = static_cast<const std::byte*>(a.x) + std::size_t(row)*k*elem;
@@ -212,13 +213,17 @@ void multiply(Bump& scratch, const PreparedWeight& w, const Run& a, cudaStream_t
     const auto bits = reinterpret_cast<std::uintptr_t>(w.codes) | reinterpret_cast<std::uintptr_t>(x) |
                       reinterpret_cast<std::uintptr_t>(y);
     const auto alignment = std::uint32_t(std::min<std::uintptr_t>(16, bits & (0 - bits)));
+    std::uint64_t flags = 0;
     dense_gemm({.w=w.codes,.x=x,.y=y,.m=m,.n=n,.k=k,
                 .ab_type=CUDA_R_16F,.cd_type=CUDA_R_32F,.compute=CUBLAS_COMPUTE_32F,
-                .min_align=alignment,.workspace=workspace,.workspace_bytes=k_workspace_bytes},stream);
+                .min_align=alignment,.workspace=workspace,.workspace_bytes=k_workspace_bytes,
+                .numerical_impl_flags=a.numerical_impl_flags ? &flags : nullptr},stream);
+    if (a.numerical_impl_flags) all_flags &= flags;
     restore<<<grid_for(std::size_t(m)*n), k_threads, 0, stream>>>(y,x_exp,w.exponents,w.scale,w.bias,m,n);
     CUDA_CHECK(cudaGetLastError());
     row += m;
   }
+  if (a.numerical_impl_flags) *a.numerical_impl_flags = all_flags;
 }
 
 void multiply(Bump& scratch, const Args& a, cudaStream_t stream) {
