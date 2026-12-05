@@ -32,3 +32,9 @@
 - 实现 h3::format 及 CMake CXX/CUDA 编译能力检测；固定 vendored fmt12.1.0（含许可与上游commit），不依赖外部PyTorch或安装系统包。迁移17个文件/调用方，保持格式字符串和缓存key；增加Core格式测试。
 - 实测选定32个构建步骤成功；三个原 <format> 阻塞 CUDA 单元均编译通过，h3_core 和 h3_fmt 链接为静态库；修复GCC12字符串拼接警告，重新编译通过。Core CPU 4 passed / 1 skipped（缺上游固定checkpoint）；perf-lint 0违规。详见 [I01.2 实施记录](features/I01.2-format.md)。
 - 未执行GPU推理、现代工具链 std::format 实际分支或完整引擎链接。没有性能变更声明。I01.1/I01.2 完成；剩余 I01.3–I01.6 与21项一级任务，下一步 I01.3。
+
+## 2026-12-05 — I01.3: isolate SM70 foundation and guard inference dispatch
+
+- 增加 unsupported capability 分类，现有 linear/attention 路径拒绝 pre-SM80；engine 提前检查、doctor 仍可诊断。新增真实 production profile 的 CPU 回归测试。
+- SM70 preset 仅构建当前可用 foundation，隔离全部未实现的推理目标；不链接假实现。全新构建36步、四静态库/十测试可执行程序成功。CPU 5通过/2缺fixture跳过，实际 V100 gpu_read 通过，perf-lint 0违规。混合架构预期拒绝；SM86 配置及相关三个 host 对象通过。
+- 现代 GPU 完整回归、真实计算后端、Heap/NUMA 仍未验；既有 layout.cpp GCC12 警告保留后续处理。见 [I01.3 实施记录](features/I01.3-foundation.md)。I01.4–I01.6 及21项一级任务仍待完成，下一步 I01.4。

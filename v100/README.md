@@ -28,4 +28,4 @@
 - 正式版本控制只保留精简报告、可重放小型测试与必要的结构化数据。生成视频、模型、临时编译产物、大日志、系统凭据留在忽略目录或外部路径，不提交。
 - 遵循根 [AGENTS.md](../AGENTS.md) 及上游编码、性能和测试规范；不降低现有模型质量或破坏现代 GPU 后端。
 
-当前状态：I01.1/I01.2 已完成（SM70 preset 与 host format 兼容），基础库和 scoped Core 测试已验证；生产 SM70 计算后端尚未实现。下一步 I01.3，见 ROADMAP；具体实现见 [features/I01.2-format.md](features/I01.2-format.md)。
+当前状态：I01.1–I01.3 已完成，SM70 foundation 静态库及适用测试已构建，当前推理明确拒绝未支持的架构。生产 SM70 推理仍未实现；下一步 I01.4，见 ROADMAP 和 [架构隔离记录](features/I01.3-foundation.md)。

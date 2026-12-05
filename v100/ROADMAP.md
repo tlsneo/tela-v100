@@ -50,7 +50,7 @@ I01 是下列子任务的父项，不重复计入 21 项总数。计划与接口
 |---|---|---|
 | I01.1 | **完成**：固定基准、开发分支与 sm70 preset | 新建 feature/ac922-sm70；独立 native/build/sm70 配置成功；上游 presets 保留 |
 | I01.2 | **完成**：GCC12 格式化兼容层与固定 fmt 依赖 | 17个相关源码/调用方编译；Core CPU 4通过、1缺fixture跳过；fmt12.1.0本地构建，见 [实施记录](features/I01.2-format.md) |
-| I01.3 | SM70 capability、精度/执行 path 与目标隔离 | 保留现代 arch；不支持的 kernel/组合有明确错误，不选择 trap 路径 |
+| I01.3 | **完成**：SM70 capability 与现阶段目标隔离 | 现有推理拒绝 pre-SM80；SM70 foundation 独立构建，现代 SM86 相关对象通过；见 [实施记录](features/I01.3-foundation.md) |
 | I01.4 | 基础库与可链接 SM70 目标 | 新干净 build tree；无 unresolved symbols、非法架构 PTX 或伪成功 stub；明确未实现功能 |
 | I01.5 | Heap、NUMA、设备/stream ownership 基础验证 | 实际 alloc/grow/release、错误回退、CPU DRAM 预算、每设备独立资源 |
 | I01.6 | 构建/测试/perf-lint 回归 | 保存命令、实际结果、限制；现代 GPU 回归未执行则标明 |
@@ -80,7 +80,7 @@ I01 → I02（原 Ref2VA INT8 真实权重）→ I03 / I04 → I05 / I06 → I07
 
 ## 当前下一步
 
-I01.3：SM70 capability、实际计算路径及架构源码隔离。I01.1/I01.2 已完成，随后 I01.4–I01.6；父项 I01 与21项一级任务仍未完成。
+I01.4：在已链接的 foundation 上接入真实 DenseGemm 计算原语并实测，补齐基础库验收。I01.1–I01.3 已完成，随后 I01.5–I01.6；父项 I01 与21项一级任务仍未完成。
 
 ## 任务完成记录约定
 

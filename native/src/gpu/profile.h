@@ -26,6 +26,7 @@ struct Facts {
 enum class Support : std::uint8_t {
   tested,
   untested,
+  unsupported,
 };
 
 enum class Residency : std::uint8_t {
@@ -58,6 +59,8 @@ struct Profile {
 
 Facts read(int device);
 attn::Device device(const Facts& facts);
+Support support(const Facts& facts);
+void require_inference(const Facts& facts);
 Profile pick(const Facts& facts, const Overrides& overrides);
 
 bool supported(linear::Format format, const Facts& facts);

@@ -52,7 +52,7 @@
     {
       "name": "sm70",
       "inherits": "dev",
-      "displayName": "Volta V100 (sm_70) port development",
+      "displayName": "Volta V100 (sm_70) foundation; inference not implemented yet",
       "cacheVariables": {
         "CMAKE_CUDA_ARCHITECTURES": "70"
       }

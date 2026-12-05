@@ -35,10 +35,16 @@ int main() {
     if (fields != 2 || !integrated) check::require(fields == 3, "cannot parse nvidia-smi output: " + line);
     const unsigned long long total = fields == 2 ? os::host_mem_total_bytes() : mib << 20;
 
-    const gpu::Profile profile = gpu::pick(facts, {});
+    std::string precision = "unsupported";
+    if (gpu::support(facts) == gpu::Support::unsupported) {
+      const std::string err = check::error_of([&] { (void)gpu::pick(facts, {}); });
+      check::require(err.find("inference is not implemented") != std::string::npos, "unsupported GPU must reject inference");
+    } else {
+      precision = gpu::name(gpu::pick(facts, {}).precision);
+    }
     std::cerr << "read cc=" << facts.cc << " sms=" << facts.sms << " l2=" << facts.l2 << " smem_per_sm=" << facts.smem_per_sm
               << " smem=" << facts.smem << " vram=" << facts.vram << " has_fp8=" << facts.has_fp8
-              << " precision=" << gpu::name(profile.precision) << "  nvidia-smi: " << line << "\n";
+              << " precision=" << precision << "  nvidia-smi: " << line << "\n";
 
     check::require(facts.cc == major * 10 + minor, "cc matches compute_cap");
     check::require(facts.has_fp8 == (facts.cc >= 89), "has_fp8 is cc >= 8.9");

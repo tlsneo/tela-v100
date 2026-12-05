@@ -487,6 +487,7 @@ void apply_pdd_defaults(Options& options, int pdd_steps, std::span<const float> 
 }
 
 gpu::Profile pick_profile(const gpu::Facts& facts, const Options& options) {
+  gpu::require_inference(facts);
   if (options.is_vae_decode_int4 && !gpu::supported(linear::Format::int4, linear::Path::base, facts)) {
     throw std::runtime_error("vae-video-dec=int4 is unsupported on compute capability " +
                              std::to_string(facts.cc / 10) + "." + std::to_string(facts.cc % 10) +

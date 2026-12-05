@@ -107,7 +107,11 @@ inline DoctorReport collect_doctor_report(int device = 0, const std::filesystem:
       if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) r.vram_free_bytes = free_b, r.vram_total_bytes = total_b;
       (void)cudaDriverGetVersion(&r.driver_version);
       (void)cudaRuntimeGetVersion(&r.runtime_version);
-      r.support_status = gpu::pick(gpu::read(device), {}).support == gpu::Support::tested ? "supported" : "untested";
+      switch (gpu::support(gpu::read(device))) {
+        case gpu::Support::tested: r.support_status = "supported"; break;
+        case gpu::Support::untested: r.support_status = "untested"; break;
+        case gpu::Support::unsupported: r.support_status = "unsupported"; break;
+      }
     }
   }
 
