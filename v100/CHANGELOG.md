@@ -50,3 +50,9 @@
 - POWER Linux CPU DRAM预算排除无CPU HBM节点、尊重allowed/bind/interleave；动态保守free，环境覆盖不能抬高预算。Heap/Arena/Stream/Event显式归属，错误device/stream拒绝，owner释放和空Heap重绑；检查分配溢出。
 - core_os 4次通过（default、双CPU节点、各单节点），core_heap扩展六卡2次通过；最终每卡free前后完全一致，pin计数复原；原pin/restore测试保留，perf-lint 0违规。[实施](features/I01.5-memory-ownership.md)、[实测](benchmarks/2026-12-05-I01.5-memory.md)。
 - 先前core_io冷缓存前提失败由I01.6解决。没有全局NUMA策略修改、真实模型或NCCL执行。I01.6与21项一级任务仍待完成。
+
+## 2026-12-05 — I01.6: foundation regression and close I01
+
+- core_io fixture先flush/fsync再驱逐缓存，保留冷/热、parity、worker异常及pageable fallback断言；修复layout.cpp既有GCC12字符串警告，按编译能力选择warning选项。
+- 新SM70构建40/40、5静态库/11测试，9通过/2缺fixture跳过/0失败，4个GPU L0均通过，零编译警告/错误匹配。core_io冷/热12切片各74613074字节逐字节一致，Pinned上传和低RAM回退通过；SM86相关28步/4CPU通过。perf-lint 0违规。[验收](features/I01.6-regression.md)、[实测](benchmarks/2026-12-05-I01.6-foundation-regression.md)。
+- I01.1–I01.6 独立提交全部完成，M1达成；剩余20项一级任务。完整模型、现代GPU运行及两个上游fixture相关测试仍未验，未声称端到端生成或速度提升。下一步I02（真实W8A16/W16A16）。

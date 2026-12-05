@@ -8,9 +8,10 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -86,6 +87,8 @@ void run_parity_case(const fs::path& path, const std::vector<std::uint8_t>& ref,
 #endif
   }
 
+  std::printf("core_io initial warm=%d cached=%d direct_align=%zu\n",
+              int(warm), int(mf.is_cached(0, mf.size())), mf.direct_align_bytes());
   const std::size_t fsz = ref.size();
   const std::vector<SliceSpec> specs = {
       {fsz - 317, 317},
@@ -157,6 +160,8 @@ void run_parity_case(const fs::path& path, const std::vector<std::uint8_t>& ref,
                 " len=" + std::to_string(s.len));
     dst_off += s.len;
   }
+  std::printf("core_io parity warm=%d slices=%zu bytes=%zu direct_align=%zu pinned_upload=%d\n",
+              int(warm), specs.size(), total_bytes, mf.direct_align_bytes(), int(dev_loader.ready()));
 }
 
 void run_edge_cases(const fs::path& path, const std::vector<std::uint8_t>& ref) {
@@ -189,6 +194,7 @@ void run_edge_cases(const fs::path& path, const std::vector<std::uint8_t>& ref) 
   CUDA_CHECK(cudaMemcpyAsync(back.data(), dev_buf.at(0), back.size(), cudaMemcpyDeviceToHost, stream.get()));
   CUDA_CHECK(cudaStreamSynchronize(stream.get()));
   require(std::memcmp(back.data(), ref.data() + 123, back.size()) == 0, "ready() == false fallback bit-exact");
+  std::printf("core_io low-RAM fallback PASS bytes=%zu\n", back.size());
 }
 
 }
@@ -202,13 +208,15 @@ int main() {
     }
 
     const fs::path path = io_scratch_dir() / ("tela_core_io_" + std::to_string(os::process_id()) + ".bin");
-    {
-      std::ofstream out(path, std::ios::binary | std::ios::trunc);
-      out.write(reinterpret_cast<const char*>(ref.data()), static_cast<std::streamsize>(ref.size()));
-      require(static_cast<bool>(out), "write 73 MiB test file");
-    }
-
     try {
+      {
+        std::unique_ptr<std::FILE, decltype(&std::fclose)> out(os::open_file_write(path), &std::fclose);
+        require(out != nullptr, "open I/O test file");
+        require(std::fwrite(ref.data(), 1, ref.size(), out.get()) == ref.size(), "write 73 MiB test file");
+        require(std::fflush(out.get()) == 0, "flush I/O test file");
+        os::sync_file(out.get(), path);
+        require(std::fclose(out.release()) == 0, "close I/O test file");
+      }
       run_parity_case(path, ref, false);
       run_parity_case(path, ref, true);
       run_edge_cases(path, ref);

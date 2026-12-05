@@ -1,4 +1,5 @@
 #include "layout/layout.h"
+#include "core/format.h"
 
 #include <algorithm>
 #include <array>
@@ -52,7 +53,7 @@ void check_layout(std::span<const Segment> segments, std::span<const double> pos
     const Segment& s = segments[i];
     const int n = s.end - s.begin;
     if (s.begin != row || n <= 0)
-      fail(i, "[" + std::to_string(s.begin) + ", " + std::to_string(s.end) + ") is empty or does not continue the rows before it (row " + std::to_string(row) + ")");
+      fail(i, h3::format("[{}, {}) is empty or does not continue the rows before it (row {})", s.begin, s.end, row));
     const bool bad_grid = has_grid(s.kind)
         ? (std::min({s.t, s.h, s.w}) <= 0 || (s.is_sparse && (s.kind == Kind::ref_img || s.kind == Kind::cond) ? n > std::int64_t(s.t) * s.h * s.w : std::int64_t(s.t) * s.h * s.w != n))
         : (s.t || s.h || s.w);

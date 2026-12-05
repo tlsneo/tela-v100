@@ -9,6 +9,7 @@
 | 2026-12-05 | [sm70-baseline](2026-12-05-sm70-baseline.md) | 前期独立 WMMA、GEMM、VMM、P2P capability、fmt；不是完整 Tela 性能 |
 | 2026-12-05 | [I01.4 DenseGemm](2026-12-05-I01.4-dense-gemm.md) | Tela 生产 GEMM 两轮实测、H3维度、FP32输出、stride/alpha/beta；非完整推理 |
 | 2026-12-05 | [I01.5 memory](2026-12-05-I01.5-memory.md) | CPU-only NUMA预算、单/双节点绑定、六卡实际资源归属与显存回收 |
+| 2026-12-05 | [I01.6 regression](2026-12-05-I01.6-foundation-regression.md) | I01最终干净构建、全部已注册测试、六卡内存回收、冷/热I/O及GEMM重跑 |
 
 ## 比较规则
 

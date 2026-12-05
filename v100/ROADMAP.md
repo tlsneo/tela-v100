@@ -14,7 +14,13 @@
 | R17/R18 | 外部参考项目清点与关键实现审计 | 本机 research/；目标代码复用前固定来源和许可 |
 | CPU references | H256/NVFP4 数学及 Ulysses 1/2/4/6、Ring LSE 合同 | benchmarks/probes/ |
 
-## 剩余任务（21 项）
+## 已完成实施任务
+
+| ID | 结果 | 证据 |
+|---|---|---|
+| I01 | VERIFIED：SM70 foundation，六个子任务全部完成，M1达成（非完整推理） | [最终验收](features/I01.6-regression.md) |
+
+## 剩余任务（20 项）
 
 以下各项当前均为未完成。验收条件须细化为可复现测试，完成时更新 FEATURES 与 CHANGELOG。不能以编译单元成功或独立 probe 通过代替引擎验收。
 
@@ -25,7 +31,6 @@
 | R11V | P0 | Volta Attention 独立编译及mask/LSE | R11,R14 | dense生产shape实测、mask与LSE支持清单 |
 | R12V | P0/P1 | 真实tensor数据、完整loader与量化格式补充验证 | R12 | W8A16真实scale/逐层数值；Qwen packed INT4、Video FP16/INT8、Audio完整schema与LoRA；按需INT4/NVFP4真实权重与codec，保留原文件 |
 | R13 | P0 | 本地 Raylight 四+二并行及数值调用链 | R03 | 逐阶段标注 token/模态/时间/精度/collective，确定可移植算法 |
-| I01 | P0 | 架构dispatch、SM70源码隔离、format兼容层 | R09V,R14 | 固定fmt依赖/兼容接口、GCC12/CUDA12.4可链接基础目标，明确禁用未实现kernel，现代arch回归；实际Heap验证 |
 | I02 | P0 | W16A16/W8A16 + FP32 epilogue | R08,R12,I01 | 与真实/合成 reference 对照，实际 TC 证据 |
 | I03 | P0 | INT4、NVFP4、FP8 解码与 SVD/Hadamard | R10,R12,I02 | 不改 checkpoint 语义、完整/变换域一致性 |
 | I04 | P0 | SM70 dense Attention、Norm、RoPE、MLP | R11,I02 | 真实 H3 shape/mask/LSE/溢出测试通过 |
@@ -44,7 +49,7 @@
 
 ## I01 — 第一阶段实施拆分
 
-I01 是下列子任务的父项，不重复计入 21 项总数。计划与接口选择是候选设计，尚未实现。
+I01 是下列六个已完成子任务的父项，已从一级剩余任务中移除。完整推理仍由后续任务实现。
 
 | 子任务 | 内容 | 验收 |
 |---|---|---|
@@ -53,7 +58,7 @@ I01 是下列子任务的父项，不重复计入 21 项总数。计划与接口
 | I01.3 | **完成**：SM70 capability 与现阶段目标隔离 | 现有推理拒绝 pre-SM80；SM70 foundation 独立构建，现代 SM86 相关对象通过；见 [实施记录](features/I01.3-foundation.md) |
 | I01.4 | **完成**：可链接 SM70 基础库与生产 DenseGemm | 全新构建40步，5静态库/11测试目标；V100 FP16→FP32 实测8个H3维度；见 [实施记录](features/I01.4-dense-gemm.md) |
 | I01.5 | **完成**：Heap、NUMA、设备/Stream ownership | 真实CPU内存政策测试、六卡分配/恢复/拒绝错误归属/回收；[实施记录](features/I01.5-memory-ownership.md) |
-| I01.6 | 构建/测试/perf-lint 回归 | 保存命令、实际结果、限制；现代 GPU 回归未执行则标明 |
+| I01.6 | **完成**：构建/测试/perf-lint 回归 | 新构建40步，9通过/2缺fixture跳过/0失败，4个GPU L0通过；SM86相关28步及4CPU通过；[最终验收](features/I01.6-regression.md) |
 
 ## 执行顺序
 
@@ -63,11 +68,11 @@ I01 → I02（原 Ref2VA INT8 真实权重）→ I03 / I04 → I05 / I06 → I07
 
 ## 开发里程碑（M1–M7）
 
-里程碑用于判断实际可交付能力，和上面的21个任务不是重复计数。当前全部未完成；高级候选不要求为了凑齐列表而全部实现。
+里程碑用于判断实际可交付能力，不重复计算一级任务。M1已完成，M2–M7待完成；高级候选不要求为了凑齐列表而全部实现。
 
 | ID | 里程碑 | 验收标志 |
 |---|---|---|
-| M1 | 基础支持 | I01：POWER9/SM70 基础目标干净编译、链接，明确未实现能力 |
+| M1 | **完成**：基础支持 | I01：POWER9/SM70 foundation干净编译、链接、实机回归，明确未实现能力 |
 | M2 | 核心计算 | I02/I03：真实 INT8/INT4/FP4 等可用权重合同与 FP16 TC 数值验证；无对应真实权重时标明阻塞，不假报通过 |
 | M3 | 单卡生成基线 | I04–I06：标准 H3 最小真实音视频生成，单卡阶段式 streaming/offload；完整编码/解码验收 |
 | M4 | 四卡生成 | I07：Ulysses4、真实同层并行、音视频输出及与基线正确性对照 |
@@ -80,7 +85,7 @@ I01 → I02（原 Ref2VA INT8 真实权重）→ I03 / I04 → I05 / I06 → I07
 
 ## 当前下一步
 
-I01.6：修复 core_io 冷缓存测试失败、处理既有编译警告并运行干净 foundation 全量适用回归。I01.1–I01.5 已完成；父项 I01 与21项一级任务仍未完成。
+I02：W16A16/W8A16、动态缩放、H256 ConvRot 与 FP32 epilogue；先用真实 Ref2VA INT8 权重逐层数值对照，必要的真实 tensor 调查归 R12V。I01.1–I01.6 均已完成，M1达成；剩余20项一级任务。
 
 ## 任务完成记录约定
 

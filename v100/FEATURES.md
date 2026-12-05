@@ -8,7 +8,7 @@
 
 | ID | 特性 | 状态 | 目标/限制 |
 |---|---|---|---|
-| I01 | POWER9 / CUDA12.4 SM70 构建与 capability | IN_PROGRESS | I01.1–I01.5 已验：[格式](features/I01.2-format.md)、[隔离](features/I01.3-foundation.md)、[GEMM](features/I01.4-dense-gemm.md)、[内存归属](features/I01.5-memory-ownership.md)；I01.6 待完成 |
+| I01 | POWER9 / CUDA12.4 SM70 构建与 capability | VERIFIED | 六子任务全部完成；限当前foundation库、GEMM、内存/设备及适用测试。见 [最终验收](features/I01.6-regression.md)；完整推理、现代GPU运行仍未支持/未验 |
 | I02 | W16A16 / W8A16 | PLANNED | BF16/INT8 存储、H256、FP16 GEMM、FP32 output/epilogue、动态缩放 |
 | I03 | W4A16 / NVFP4 / FP8 / SVDQuant | PLANNED | 原格式 codec、Smooth Scale、Hadamard、低秩及 LoRA 数学不丢失 |
 | I04 | Volta Dense Attention | PLANNED | D128、FP16 QKV、FP32 stats、Norm/RoPE、有效长度、可选 LSE |
@@ -22,7 +22,7 @@
 | I12 | 并行组件与模型变体 | PLANNED | Qwen/VAE 分片与时序边界、HyperFlow 低秩和双时间 |
 | I13 | 质量、性能与稳定性 | PLANNED | 冷/warm、同配置 1/2/4/6 卡、失败恢复及现代 GPU 回归 |
 
-一级生产特性尚无 VERIFIED；子能力 I01.4 的基础 DenseGemm 已通过实际 GPU 验证，不代表完整 SM70 推理已支持。
+I01 已按 SM70 foundation 范围 VERIFIED；I02–I13 尚未完成。不能将基础计算和资源测试等同完整推理支持。
 
 完整子能力及候选技术见 [FEATURE_SCOPE.md](FEATURE_SCOPE.md)，按 F01–F08 分类并映射 I/R 任务。实现时依据具体能力 ID 更新本表和相应细节，不能把父任务完成自动等同其所有扩展/候选能力已通过。
 
@@ -30,7 +30,7 @@
 
 | 能力 | 状态 | 证据范围 |
 |---|---|---|
-| CUDA12.4 / GCC12 / CMake3.31.10 SM70 configure | PROBE | 配置成功；完整链接仍失败 |
+| CUDA12.4 / GCC12 / CMake3.31.10 SM70 configure | PROBE | 原配置已通过；I01后续已完成foundation实际链接和回归，完整模型目标仍待实现 |
 | fmt 12.1.0 / nvcc C++20 | PROBE | 原独立8种格式通过；后续 I01.2 已接入、17个源文件/调用方编译及10项格式断言通过（见实施记录） |
 | Volta WMMA | PROBE | 全 256 个结果正确，SASS 含 HMMA.884 |
 | cuBLAS / cuBLASLt FP16→FP32 | PROBE | 真实 H3 矩阵维度、合成输入、抽样数值及 GEMM 吞吐 |
