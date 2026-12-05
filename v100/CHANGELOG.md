@@ -38,3 +38,9 @@
 - 增加 unsupported capability 分类，现有 linear/attention 路径拒绝 pre-SM80；engine 提前检查、doctor 仍可诊断。新增真实 production profile 的 CPU 回归测试。
 - SM70 preset 仅构建当前可用 foundation，隔离全部未实现的推理目标；不链接假实现。全新构建36步、四静态库/十测试可执行程序成功。CPU 5通过/2缺fixture跳过，实际 V100 gpu_read 通过，perf-lint 0违规。混合架构预期拒绝；SM86 配置及相关三个 host 对象通过。
 - 现代 GPU 完整回归、真实计算后端、Heap/NUMA 仍未验；既有 layout.cpp GCC12 警告保留后续处理。见 [I01.3 实施记录](features/I01.3-foundation.md)。I01.4–I01.6 及21项一级任务仍待完成，下一步 I01.4。
+
+## 2026-12-05 — I01.4: link and validate production DenseGemm
+
+- 在 SM70 foundation 接入原有 blas.cpp/h3_kernels、cuBLASLt，不引入新的 GEMM 算法或假实现；新增 L0 测试覆盖真实 H3 矩阵维度、FP16输入/FP32输出、stride、alpha/beta 和宽数值范围。
+- 干净构建40步、5静态库/11测试目标成功，CPU 5通过/2缺fixture跳过，gpu_read 与 kernels_dense_gemm 通过，SM86 测试对象编译成功，perf-lint 0违规。两轮生产 GEMM 测试的全部抽样误差为0；FP32范围131072正确，实测详见 [报告](benchmarks/2026-12-05-I01.4-dense-gemm.md)。
+- 首次系统CMake过旧的配置错误已通过既有3.31.10工具解决。仍保留既有layout警告；未测完整模型、真实量化权重、NCCL或现代GPU运行。I01.5–I01.6 与21项一级任务仍待完成；下一步 I01.5。

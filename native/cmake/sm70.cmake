@@ -1,3 +1,6 @@
+add_library(h3_kernels STATIC src/kernels/linear/blas.cpp)
+target_link_libraries(h3_kernels PUBLIC h3_core CUDA::cublasLt)
+
 if(H3_TESTS)
   enable_testing()
   set(h3_sm70_tests
@@ -11,6 +14,7 @@ if(H3_TESTS)
     tests/l0/core_heap.cu
     tests/l0/core_io.cu
     tests/l0/gpu_read.cpp
+    tests/l0/kernels_dense_gemm.cu
   )
   foreach(file IN LISTS h3_sm70_tests)
     get_filename_component(name ${file} NAME_WE)

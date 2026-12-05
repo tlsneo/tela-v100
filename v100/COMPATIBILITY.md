@@ -36,6 +36,8 @@ I01.2 更新：GCC12 下采用固定 fmt12.1.0 静态依赖及统一 h3::format�
 
 I01.3 更新：明确 SM70 独立 foundation（core/layout/gpu 及相关测试），现代推理目标暂不构建，不用空 stub 替代；当前 gpu::pick 与 supported 拒绝 pre-SM80 推理，设备查询仍正常。实际干净构建36步完成，V100 gpu_read 通过；SM86 配置及三个相关 host 对象通过。混合70/现代架构暂拒绝。见 [实施记录](features/I01.3-foundation.md)。完整推理及真实SM70计算尚未支持。
 
+I01.4 更新：SM70 foundation 纳入原生 h3_kernels（现仅共享 blas.cpp），真实 linear::dense_gemm 使用 cuBLASLt FP16→FP32 在V100通过。全新构建40步，八组H3矩阵维度合成输入抽样误差均0；真实权重解码和模型执行仍待后续任务。见 [实施记录](features/I01.4-dense-gemm.md) 与 [性能报告](benchmarks/2026-12-05-I01.4-dense-gemm.md)。
+
 ## 权重兼容性初步基线
 
 所有8个文件的 header/offset/size 检查无错误。以下仅为特定结构合同调查，并非完整 loader 运行或模型质量验收。

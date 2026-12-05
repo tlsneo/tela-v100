@@ -8,7 +8,7 @@
 
 | ID | 特性 | 状态 | 目标/限制 |
 |---|---|---|---|
-| I01 | POWER9 / CUDA12.4 SM70 构建与 capability | IN_PROGRESS | I01.1–I01.3 已验：[格式](features/I01.2-format.md)、[架构隔离](features/I01.3-foundation.md)；I01.4–I01.6 待完成 |
+| I01 | POWER9 / CUDA12.4 SM70 构建与 capability | IN_PROGRESS | I01.1–I01.4 已验：[格式](features/I01.2-format.md)、[架构隔离](features/I01.3-foundation.md)、[生产 GEMM](features/I01.4-dense-gemm.md)；I01.5–I01.6 待完成 |
 | I02 | W16A16 / W8A16 | PLANNED | BF16/INT8 存储、H256、FP16 GEMM、FP32 output/epilogue、动态缩放 |
 | I03 | W4A16 / NVFP4 / FP8 / SVDQuant | PLANNED | 原格式 codec、Smooth Scale、Hadamard、低秩及 LoRA 数学不丢失 |
 | I04 | Volta Dense Attention | PLANNED | D128、FP16 QKV、FP32 stats、Norm/RoPE、有效长度、可选 LSE |
@@ -22,7 +22,7 @@
 | I12 | 并行组件与模型变体 | PLANNED | Qwen/VAE 分片与时序边界、HyperFlow 低秩和双时间 |
 | I13 | 质量、性能与稳定性 | PLANNED | 冷/warm、同配置 1/2/4/6 卡、失败恢复及现代 GPU 回归 |
 
-当前没有生产 SM70 特性被标记为 VERIFIED。
+一级生产特性尚无 VERIFIED；子能力 I01.4 的基础 DenseGemm 已通过实际 GPU 验证，不代表完整 SM70 推理已支持。
 
 完整子能力及候选技术见 [FEATURE_SCOPE.md](FEATURE_SCOPE.md)，按 F01–F08 分类并映射 I/R 任务。实现时依据具体能力 ID 更新本表和相应细节，不能把父任务完成自动等同其所有扩展/候选能力已通过。
 

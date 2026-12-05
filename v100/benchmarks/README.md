@@ -7,6 +7,7 @@
 | 日期 | 报告 | 范围 |
 |---|---|---|
 | 2026-12-05 | [sm70-baseline](2026-12-05-sm70-baseline.md) | 前期独立 WMMA、GEMM、VMM、P2P capability、fmt；不是完整 Tela 性能 |
+| 2026-12-05 | [I01.4 DenseGemm](2026-12-05-I01.4-dense-gemm.md) | Tela 生产 GEMM 两轮实测、H3维度、FP32输出、stride/alpha/beta；非完整推理 |
 
 ## 比较规则
 
