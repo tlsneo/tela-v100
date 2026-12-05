@@ -30,9 +30,9 @@
 | R07 | P0 | 核对旧 h3test 路径/软链接与当前工具链 | R01 | 只读确认真实路径及可复用构建，避免盲跑脚本 |
 | R10V | P0 | NVFP4 HMMA/TurboMind 真实大矩阵复验 | R10,R14 | GPU正确性、依赖编译、吞吐、显存、许可 |
 | R11V | P0 | Volta Attention 独立编译及mask/LSE | R11,R14 | dense生产shape实测、mask与LSE支持清单 |
-| R12V | P0/P1 | 真实tensor数据、完整loader与量化格式补充验证 | R12 | Ref2VA主DiT 200个W8A16投影已验（I02.6）；余完整loader、Qwen packed INT4、Video FP16/INT8、Audio完整schema与LoRA；按需INT4/NVFP4真实权重与codec，保留原文件 |
+| R12V | P0/P1 | 真实tensor数据、完整loader与量化格式补充验证 | R12 | Ref2VA主DiT 200个W8A16及Qwen packed INT4 350个投影已验（I02.6/I03.6）；余完整loader、Video FP16/INT8、Audio完整schema与LoRA；按需INT4/NVFP4真实权重与codec，保留原文件 |
 | R13 | P0 | 本地 Raylight 四+二并行及数值调用链 | R03 | 逐阶段标注 token/模态/时间/精度/collective，确定可移植算法 |
-| I03 | P0 | INT4、NVFP4、FP8 解码与 SVD/Hadamard | R10,R12,I02 | 不改 checkpoint 语义、完整/变换域一致性 |
+| I03 | P0 | 低比特A16实现完成；仅余真实native/FP8验收（BLOCKED） | R10,R12,I02 | 补充实际校准native INT4/SVDQuant、NVFP4、FP8文件并独立逐投影验证；Qwen 350/350及合成已验 |
 | I04 | P0 | SM70 dense Attention、Norm、RoPE、MLP | R11,I02 | 真实 H3 shape/mask/LSE/溢出测试通过 |
 | I05 | P1 | 单 Block 与最小端到端 H3 | I02,I04 | 逐层对照及小尺寸真实输出；单卡容量不足用明确 streaming |
 | I06 | P1 | Qwen3-VL、Image/Video/Audio VAE 与 PPC codec | I01,I05 | 逐组件验证，原帧和媒体对照、音画正确 |
@@ -85,7 +85,7 @@ I03 细化为六个独立子任务（不增加一级任务总数）。
 | I03.3 | **完成**：NVFP4 E2M1、块/全局scale、H16 | 2032码值组合、尾部、NaN隔离、生产QKV；[记录](features/I03.3-nvfp4-a16.md) |
 | I03.4 | **完成**：FP8 E4M3FN/E5M2 A16 | 全512编码、非有限隔离、实际H3 QKV/out shape；[记录](features/I03.4-fp8-a16.md) |
 | I03.5 | **完成**：Smooth Scale、SVDQuant与LoRA | 6组实机、精确布局/fold、rank32/64/0、外部rank3、gate/快照/分块；[记录](features/I03.5-svd-a16.md) |
-| I03.6 | 真实权重、性能及全量回归 | Qwen真实350个W4投影；实际native INT4/NVFP4/FP8权重若缺失，明确记录阻塞；不可把合成/转换夹具当作独立真实checkpoint |
+| I03.6 | **已验可用数据；BLOCKED**：缺独立native/FP8真实权重 | Qwen 350/350、44800抽样、14生产shape HMMA、干净构建16通过/2跳过；[记录](features/I03.6-real-qwen-int4.md)。仍需真实校准native INT4/SVDQuant、NVFP4与FP8文件 |
 
 ## 执行顺序
 
@@ -100,7 +100,7 @@ I01 → I02（原 Ref2VA INT8 真实权重）→ I03 / I04 → I05 / I06 → I07
 | ID | 里程碑 | 验收标志 |
 |---|---|---|
 | M1 | **完成**：基础支持 | I01：POWER9/SM70 foundation干净编译、链接、实机回归，明确未实现能力 |
-| M2 | 核心计算 | I02/I03：真实 INT8/INT4/FP4 等可用权重合同与 FP16 TC 数值验证；无对应真实权重时标明阻塞，不假报通过 |
+| M2 | **部分验收**：核心计算 | I02/I03计算实现及真实INT8/packed INT4通过；native SVD/FP4/FP8真实文件缺失，完整M2阻塞 |
 | M3 | 单卡生成基线 | I04–I06：标准 H3 最小真实音视频生成，单卡阶段式 streaming/offload；完整编码/解码验收 |
 | M4 | 四卡生成 | I07：Ulysses4、真实同层并行、音视频输出及与基线正确性对照 |
 | M5 | 六卡生成 | I08/I09：压缩权重管理、Ulysses6、六张 V100 同层计算、实际性能 |
@@ -112,7 +112,7 @@ I01 → I02（原 Ref2VA INT8 真实权重）→ I03 / I04 → I05 / I06 → I07
 
 ## 当前下一步
 
-I03.6：真实Qwen 350投影、真实shape性能、干净回归；I03.1–I03.5完成，独立native INT4/NVFP4/FP8权重缺失验收边界保留，19项一级任务。
+I03.1–I03.5完成；I03.6现有数据全验，剩独立真实native INT4/SVDQuant、NVFP4及FP8 checkpoint验收阻塞，I03仍计入19项。可补权重后收尾；否则建议R11V/I04（不依赖上述缺失权重）。
 
 ## 任务完成记录约定
 

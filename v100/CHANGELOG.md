@@ -111,3 +111,8 @@
 
 - 新增SM70 cold layout准备：INT4 scale转置、NVFP4 K64/N4 pack、BF16 D_eff fold；main仅对原输入除smooth及旋转，SVD/外部LoRA均消费原x。六组实机，rank0/32/64+外部rank3、gate/快照/分块，真实H3 shape合成权重，精确布局及fold通过；6 L0回归、30入口零spill、SM86 3对象、lint0。[实现](features/I03.5-svd-a16.md)、[实测](benchmarks/2026-12-05-I03.5-svd-a16.md)。
 - 真实校准权重与完整loader尚未验；I03.6待完成，19项一级任务。
+
+## 2026-12-05 — I03.6: real packed Qwen INT4 and available-data regression
+
+- 350/350实际Qwen packed H256 W4投影、44800抽样输出通过FP64原域对照，最大layer相对L2 0.00060948516；14大矩阵HMMA、warm/cold实测。干净SM70 59步，16通过/2原fixture跳过/0失败，两个真实checkpoint L1及全部9 L0通过；SM86相关11对象检查（6重编）、30入口零spill、lint0。[验收](features/I03.6-real-qwen-int4.md)、[性能](benchmarks/2026-12-05-I03.6-qwen-int4.md)、[逐投影CSV](benchmarks/2026-12-05-I03.6-qwen-int4.csv)。
+- I03计算实现完成，真实native INT4/SVDQuant、NVFP4、FP8 checkpoint缺失使I03.6完整验收仍BLOCKED；不将合成数据标为真实权重。M2部分验收，19项一级任务。推荐补对应文件或推进独立R11V/I04。未运行完整模型/真实生成/现代GPU。

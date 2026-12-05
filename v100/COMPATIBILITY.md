@@ -68,3 +68,5 @@ I01.6 更新：I01 foundation已完成，修复core_io脏页导致的冷缓存�
 - 所有复用代码必须先固定上游 URL/commit/file/license，保留版权与 NOTICE；不把 GPL 代码直接复制到 Apache 2.0 项目。旧路径、外部依赖及所有实际运行限制按任务继续核查。
 
 I03.1 更新：Qwen3-VL 原packed INT4 350/350 元数据、形状和实际scale检查通过；所有scale在0.00018745601119007915–0.17127051949501038之间。该格式不等于Tela native signed groupwise Walsh INT4或Qwen W4G32。未在已检查本机权重中找到native SVDQuant、NVFP4或FP8独立checkpoint。具体支持边界见 [I03.1格式合同](features/I03.1-codec-contract.md)。
+
+I03.6 更新：实际Qwen packed INT4 350/350投影FP64抽样通过，14生产shape实测Lt HMMA；native INT4/SVDQuant/NVFP4/FP8软件计算与合成SVD已验，缺对应真实文件，完整验收保留阻塞。参见 [I03.6](features/I03.6-real-qwen-int4.md)。

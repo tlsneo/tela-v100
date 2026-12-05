@@ -28,6 +28,8 @@
 
 | 2026-12-05 | [I03.5 Smooth/SVD](2026-12-05-I03.5-svd-a16.md) | native布局/fold、低秩叠加、真实shape合成GPU |
 
+| 2026-12-05 | [I03.6 real Qwen INT4](2026-12-05-I03.6-qwen-int4.md) | 350真实投影/14生产shape/干净回归；[逐投影CSV](2026-12-05-I03.6-qwen-int4.csv)、[大矩阵CSV](2026-12-05-I03.6-qwen-int4-bench.csv)；native/FP8真实权重缺失 |
+
 ## 比较规则
 
 - 固定硬件、实际 GPU/rank 绑定、驱动、工具链、代码 commit、权重及输入、计算精度、通信策略、采样与输出规格；不混合模型、分辨率、蒸馏/步数或 cold/warm 比较。
