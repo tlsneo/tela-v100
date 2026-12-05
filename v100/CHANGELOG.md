@@ -121,3 +121,8 @@
 
 - 本机原GGML CUTLASS、FlashInfer及独立FA CUTLASS头文件实际CUDA12.4/SM70编译运行，13组FP64对照通过；D128 4096×56头与16384×14头三方同条件实测，FA另验证不等长GQA、D64/D72、causal bottom-right及FP32 LSE。GGML wrapper无LSE/mask；FlashInfer与FA有spill，未采纳为生产依赖。[报告](benchmarks/2026-12-05-R11V-attention.md)。
 - R11V完成，18项一级任务；I04.1–6待完成，选择自主native WMMA在线softmax基线，保留参考性能数据，不宣称Spark/完整推理已支持。
+
+## 2026-12-05 — I04.1: native SM70 D128 dense attention
+
+- 原生WMMA FP16 QKV、FP32 QK/PV/online softmax/O；SM70 fragment 768坐标全部验，warp内probability转换，Q常驻寄存器，共享Q/KV复用，64K tile、128Q tile，34,816B smem，零全score分配。四组实机通过，M4096 H56 16.1437ms、M16384 H14 60.5560ms，初版97.8838/386.9723ms；仍慢于R11V优化参考。210 registers零spill，SM86对象编译，lint0。[实现](features/I04.1-volta-dense.md)、[报告](benchmarks/2026-12-05-I04.1-volta-dense.md)。
+- I04.2–6待完成，18项一级任务，生产仅D128无mask等头；完整模型未支持。
