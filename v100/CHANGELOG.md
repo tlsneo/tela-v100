@@ -131,3 +131,8 @@
 
 - 同一Volta kernel增加D64、内部D80逻辑D72及GQA头映射；独立Q/K/V/O stride、非对齐scalar加载、尾维0填充、padding输出隔离。10组实机，Qwen64Q/8KV D128与视觉16头D72生产shape，宽幅Q/K/V及小矩阵逐元素FP64通过，3入口零spill。[实现](features/I04.2-gqa-strides.md)、[实测](benchmarks/2026-12-05-I04.2-gqa-strides.md)。
 - I04.3–6待完成，18项一级任务；不代表完整Qwen/VAE或真实模型激活已验。
+
+## 2026-12-05 — I04.3: valid lengths, causal/segment/prefix masks and LSE
+
+- 全局位置及行区间、可选共享prefix、独立有效长度；FP32自然对数LSE、空key/全mask零输出和负无穷LSE，因果CTA裁剪。18组GPU数值测试通过；双分片LSE合并相对L2 7.37e-5；6个SM70入口零spill，SM86编译、perf-lint通过。[实现](features/I04.3-mask-lse.md)、[实测](benchmarks/2026-12-05-I04.3-mask-lse.md)。
+- I04.4–6待完成，18项一级任务。分片合并仅单GPU两次kernel及CPU合并验证，非NCCL/Ring实测；完整模型未支持。

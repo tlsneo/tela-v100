@@ -35,6 +35,7 @@
 | 2026-12-05 | [I04.1 native D128](2026-12-05-I04.1-volta-dense.md) | 原生WMMA FP32 O、两轮优化对照、生产shape |
 
 | 2026-12-05 | [I04.2 D64/72/GQA](2026-12-05-I04.2-gqa-strides.md) | 原生多维度、GQA、stride/padding/wide-range与生产shape |
+| 2026-12-05 | [I04.3 mask/LSE](2026-12-05-I04.3-mask-lse.md) | 因果、区间、prefix、空分片、FP32 LSE及单卡分片合并 |
 
 ## 比较规则
 

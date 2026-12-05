@@ -89,15 +89,37 @@ __device__ A probability(const Acc& p,int lane) {
   return out;
 }
 
+struct Bounds { int lo,hi,prefix; };
+
+__device__ Bounds bounds(const Args& a,int row) {
+  if(row>=a.mask.valid_queries)return {0,0,0};
+  int lo=0,hi=a.mask.valid_keys,prefix=0;
+  if(a.mask.ranges) {
+    const auto r=a.mask.ranges[row];
+    // Clamp before subtracting to avoid overflow for arbitrary device range values.
+    lo=max(r.begin,a.mask.key_offset)-a.mask.key_offset;
+    hi=max(r.end,a.mask.key_offset)-a.mask.key_offset;
+    prefix=max(a.mask.prefix_end,a.mask.key_offset)-a.mask.key_offset;
+  }
+  if(a.mask.causal) {
+    const int upper=max(a.mask.query_offset+row+1,a.mask.key_offset)-a.mask.key_offset;
+    hi=min(hi,upper);prefix=min(prefix,upper);
+  }
+  return {lo,min(hi,a.mask.valid_keys),min(prefix,a.mask.valid_keys)};
+}
+
+template<bool Masked>
 __device__ void softmax(Acc (&qk)[k_keys/16],float (&mx)[2],float (&sum)[2],
-                        float (&alpha)[2],int start,int keys,float scale,int lane) {
+                        float (&alpha)[2],int start,int keys,float scale,int lane,const Bounds (&range)[2]) {
   float next[2]={mx[0],mx[1]};
 #pragma unroll
   for(int j=0;j<k_keys/16;++j)
 #pragma unroll
     for(int i=0;i<Acc::num_elements;++i) {
       const int row=(i>>1)&1,col=start+j*16+acc_col(lane,i);
-      qk[j].x[i]=col<keys?qk[j].x[i]*scale:-CUDART_INF_F;
+      bool allowed=col<keys;
+      if constexpr(Masked)allowed=allowed&&(col<range[row].prefix||(col>=range[row].lo&&col<range[row].hi));
+      qk[j].x[i]=allowed?qk[j].x[i]*scale:-CUDART_INF_F;
       next[row]=fmaxf(next[row],qk[j].x[i]);
     }
 #pragma unroll
@@ -125,14 +147,14 @@ __device__ void softmax(Acc (&qk)[k_keys/16],float (&mx)[2],float (&sum)[2],
 
 #endif
 
-template<int D,int LogicalD=D>
+template<int D,int LogicalD,bool Masked>
 __global__ __launch_bounds__(k_threads,1) void dense(Args a) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
   __shared__ Tiles<D> sm;
   constexpr int ld=Tiles<D>::ld;
   const int warp=threadIdx.x/32,lane=threadIdx.x%32;
   const int head=blockIdx.y,kv_head=head/(a.heads/a.kv_heads),q_begin=int(blockIdx.x)*k_warps*k_query;
-  load_tile<D,LogicalD>(sm.q,a.q,head,q_begin,k_warps*k_query,a.queries);
+  load_tile<D,LogicalD>(sm.q,a.q,head,q_begin,k_warps*k_query,a.mask.valid_queries);
   __syncthreads();
   A query[D/16];
   Acc acc[D/16];
@@ -143,9 +165,21 @@ __global__ __launch_bounds__(k_threads,1) void dense(Args a) {
   }
   __syncthreads();
   float mx[2]={-CUDART_INF_F,-CUDART_INF_F},sum[2]={0.f,0.f};
-  for(int start=0;start<a.keys;start+=k_keys) {
-    load_tile<D,LogicalD>(sm.kv.k,a.k,kv_head,start,k_keys,a.keys);
-    load_tile<D,LogicalD>(sm.kv.v,a.v,kv_head,start,k_keys,a.keys);
+  Bounds range[2]{};
+  if constexpr(Masked) {
+#pragma unroll
+    for(int i=0;i<2;++i)range[i]=bounds(a,q_begin+warp*k_query+acc_row(lane,2*i));
+  }
+  int key_limit=q_begin<a.mask.valid_queries?a.mask.valid_keys:0;
+  if constexpr(Masked) {
+    if(a.mask.causal) {
+      const int last=q_begin+min(k_warps*k_query,max(0,a.mask.valid_queries-q_begin));
+      key_limit=min(key_limit,max(a.mask.query_offset+last,a.mask.key_offset)-a.mask.key_offset);
+    }
+  }
+  for(int start=0;start<key_limit;start+=k_keys) {
+    load_tile<D,LogicalD>(sm.kv.k,a.k,kv_head,start,k_keys,key_limit);
+    load_tile<D,LogicalD>(sm.kv.v,a.v,kv_head,start,k_keys,key_limit);
     __syncthreads();
     Acc qk[k_keys/16];
 #pragma unroll
@@ -160,7 +194,7 @@ __global__ __launch_bounds__(k_threads,1) void dense(Args a) {
       }
     }
     float alpha[2];
-    softmax(qk,mx,sum,alpha,start,a.keys,a.scale,lane);
+    softmax<Masked>(qk,mx,sum,alpha,start,key_limit,a.scale,lane,range);
 #pragma unroll
     for(int c=0;c<D/16;++c)
 #pragma unroll
@@ -188,6 +222,13 @@ __global__ __launch_bounds__(k_threads,1) void dense(Args a) {
             = denom==0.f?0.f:acc[c].x[i]/denom;
       }
     }
+  if(a.lse&&(lane&10)==0) {
+#pragma unroll
+    for(int i=0;i<2;++i) {
+      const int row=q_begin+warp*k_query+acc_row(lane,2*i);
+      if(row<a.queries)a.lse[std::int64_t(head)*a.queries+row]=sum[i]>0.f?mx[i]+logf(sum[i]):-CUDART_INF_F;
+    }
+  }
 #else
   (void)a;
 #endif
@@ -195,6 +236,7 @@ __global__ __launch_bounds__(k_threads,1) void dense(Args a) {
 
 template<class T>
 std::size_t extent(View<T> v,int rows,int heads,int dim,bool execute) {
+  if(rows==0)return 0;
   if(v.row_stride<dim || v.head_stride<dim)
     throw std::invalid_argument("volta attention: invalid view strides");
   constexpr auto limit=std::numeric_limits<std::int64_t>::max()/sizeof(T);
@@ -212,16 +254,32 @@ std::size_t extent(View<T> v,int rows,int heads,int dim,bool execute) {
 }
 
 void validate(const Args& a,bool execute) {
-  if(a.queries<=0||a.keys<=0||a.queries>std::numeric_limits<int>::max()-64||
+  if(a.queries<=0||a.keys<0||a.queries>std::numeric_limits<int>::max()-k_warps*k_query||
      a.keys>std::numeric_limits<int>::max()-64||a.heads<=0||a.heads>65535||
      a.kv_heads<=0||a.heads%a.kv_heads||(a.dim!=64&&a.dim!=72&&a.dim!=128)||!std::isfinite(a.scale)||a.scale<=0.f)
     throw std::invalid_argument("volta attention: invalid dense shape or scale");
+  const auto& m=a.mask;
+  constexpr int limit=std::numeric_limits<int>::max();
+  if(m.valid_queries< -1||m.valid_queries>a.queries||m.valid_keys< -1||m.valid_keys>a.keys||
+     m.query_offset<0||m.key_offset<0||m.query_offset>limit-a.queries||m.key_offset>limit-a.keys||
+     m.prefix_end<0||(m.prefix_end&&!m.ranges))
+    throw std::invalid_argument("volta attention: invalid mask bounds");
   const auto q=extent(a.q,a.queries,a.heads,a.dim,execute);
   const auto k=extent(a.k,a.keys,a.kv_heads,a.dim,execute);
   const auto v=extent(a.v,a.keys,a.kv_heads,a.dim,execute);
   const auto o=extent(a.out,a.queries,a.heads,a.dim,execute);
   if(execute&&(overlaps(a.q.data,q,a.out.data,o)||overlaps(a.k.data,k,a.out.data,o)||overlaps(a.v.data,v,a.out.data,o)))
     throw std::invalid_argument("volta attention: output aliases input");
+  const std::size_t rb=m.ranges?std::size_t(a.queries)*sizeof(KeyRange):0;
+  if(execute&&m.ranges&&(reinterpret_cast<std::uintptr_t>(m.ranges)%alignof(KeyRange)||overlaps(m.ranges,rb,a.out.data,o)))
+    throw std::invalid_argument("volta attention: invalid range storage");
+  if(execute&&a.lse) {
+    const auto lb=std::size_t(a.heads)*a.queries*sizeof(float);
+    if(reinterpret_cast<std::uintptr_t>(a.lse)%alignof(float)||
+       overlaps(a.lse,lb,a.q.data,q)||overlaps(a.lse,lb,a.k.data,k)||overlaps(a.lse,lb,a.v.data,v)||
+       overlaps(a.lse,lb,a.out.data,o)||overlaps(a.lse,lb,m.ranges,rb))
+      throw std::invalid_argument("volta attention: invalid LSE storage");
+  }
 }
 
 void attend(const Args& a,cudaStream_t stream) {
@@ -231,12 +289,19 @@ void attend(const Args& a,cudaStream_t stream) {
   CUDA_CHECK(cudaDeviceGetAttribute(&major,cudaDevAttrComputeCapabilityMajor,device));
   CUDA_CHECK(cudaDeviceGetAttribute(&minor,cudaDevAttrComputeCapabilityMinor,device));
   if(major!=7||minor!=0)throw std::invalid_argument("volta attention: requires SM70");
+  Args args=a;
+  if(args.mask.valid_queries<0)args.mask.valid_queries=a.queries;
+  if(args.mask.valid_keys<0)args.mask.valid_keys=a.keys;
   const dim3 grid(1+(a.queries-1)/(k_warps*k_query),a.heads);
-  switch(a.dim) {
-    case 64: dense<64><<<grid,k_threads,0,stream>>>(a);break;
-    case 72: dense<80,72><<<grid,k_threads,0,stream>>>(a);break;
-    case 128:dense<128><<<grid,k_threads,0,stream>>>(a);break;
-  }
+  const auto launch=[&]<bool Masked>() {
+    switch(a.dim) {
+      case 64: dense<64,64,Masked><<<grid,k_threads,0,stream>>>(args);break;
+      case 72: dense<80,72,Masked><<<grid,k_threads,0,stream>>>(args);break;
+      case 128:dense<128,128,Masked><<<grid,k_threads,0,stream>>>(args);break;
+    }
+  };
+  if(args.mask.causal||args.mask.ranges||args.mask.valid_queries!=a.queries)launch.template operator()<true>();
+  else launch.template operator()<false>();
   CUDA_CHECK(cudaGetLastError());
 }
 

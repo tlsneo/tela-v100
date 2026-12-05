@@ -95,7 +95,7 @@ I04 细化六子任务。I03真实低比特文件缺失不阻塞本路线。R11V
 |---|---|---|
 | I04.1 | **完成**：原生D128 dense attention | 768 fragment坐标、矩形尾部、生产shape、FP32 O及零spill；[记录](features/I04.1-volta-dense.md) |
 | I04.2 | **完成**：D64/72/128、GQA与stride | D72内部80维、完整小shape对照、wide V、实际Qwen64/8头；[记录](features/I04.2-gqa-strides.md) |
-| I04.3 | Mask、有效长度、segment、LSE | causal offset/valid lengths/row ranges、prefix及空key/全mask、FP32自然对数LSE、分片合并数学；不接受Spark/reuse |
+| I04.3 | **完成**：Mask、有效长度、segment、LSE | causal offset/valid lengths/row ranges、prefix及空key/全mask、FP32自然对数LSE、分片合并；18组实机及6入口零spill，[记录](features/I04.3-mask-lse.md) |
 | I04.4 | FP32 RMSNorm/AdaNorm、QK Norm/RoPE | H3 interleaved QKV及原始旋转顺序，Q/K归一化、宽V动态缩放与FP32 O恢复，真实shape/边界 |
 | I04.5 | FP32 nn Attention/Linear/MLP集成 | Ctx measure/replay、dense plan guard、gate/residual和真实shape，不进入未实现稀疏/整模型路径 |
 | I04.6 | 真实Ref2VA投影接入、生产尺寸及回归 | 实际权重、合成activation独立参考；长序列耗时、显存预算、干净构建与SM86编译兼容；完整模型/生成I05 |
@@ -125,7 +125,7 @@ I01 → I02（原 Ref2VA INT8 真实权重）→ I03 / I04 → I05 / I06 → I07
 
 ## 当前下一步
 
-R11V、I04.1–I04.2完成；I04.3 Mask/有效长度/segment/prefix/LSE；I04.4–I04.6待完成，18项一级任务。I03真实权重验收仍阻塞。
+R11V、I04.1–I04.3完成；I04.4 FP32 RMSNorm/AdaNorm、QK Norm/RoPE；I04.5–I04.6待完成，18项一级任务。I03真实权重验收仍阻塞。
 
 ## 任务完成记录约定
 
