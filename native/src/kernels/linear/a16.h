@@ -5,6 +5,9 @@
 
 namespace h3::linear::a16 {
 
+enum class Encoding : std::uint8_t { f16, bf16, i8, convrot_i4, group_i4 };
+enum class Rotation : int { none = 0, convrot256 = -256, walsh64 = 64, walsh128 = 128, walsh256 = 256 };
+
 struct Args {
   const void* x = nullptr;
   float* y = nullptr;
@@ -22,8 +25,9 @@ struct PreparedWeight {
   const int* exponents = nullptr;
   const float* scale = nullptr;
   const __nv_bfloat16* bias = nullptr;
-  int rows = 0, cols = 0, hadamard = 0;
-  cudaDataType source_type = CUDA_R_16BF;
+  int rows = 0, cols = 0;
+  Rotation rotation = Rotation::none;
+  Encoding encoding = Encoding::bf16;
   int device = -1;
   cudaStream_t stream = nullptr;
 };
@@ -37,6 +41,7 @@ struct Run {
   std::uint64_t* numerical_impl_flags = nullptr; // Optional host intersection across all chunks.
 };
 
+PreparedWeight prepare_weight(Bump& storage, const Weight& w, Encoding encoding, cudaStream_t stream);
 PreparedWeight prepare_weight(Bump& storage, const Weight& w, cudaDataType type, cudaStream_t stream);
 void multiply(Bump& scratch, const PreparedWeight& w, const Run& a, cudaStream_t stream);
 void multiply(Bump& scratch, const Args& a, cudaStream_t stream);

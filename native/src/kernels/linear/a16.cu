@@ -3,6 +3,7 @@
 #include "core/check.h"
 #include "kernels/linear/blas.h"
 #include "kernels/linear/convrot.cuh"
+#include "kernels/linear/hadamard.cuh"
 #include "kernels/linear/input.cuh"
 
 #include <math_constants.h>
@@ -22,15 +23,39 @@ template<class T> __device__ float widen(T x) { return float(x); }
 template<> __device__ float widen(__half x) { return __half2float(x); }
 template<> __device__ float widen(__nv_bfloat16 x) { return __bfloat162float(x); }
 
-template<class T, bool Rotate>
-__global__ void prepare_rows(const T* src, __half* dst, int* exponents, int rows, int cols) {
+template<class T>
+struct FloatRows {
+  const T* src;
+  int cols;
+  __device__ float operator()(int row, int col) const { return widen(src[std::size_t(row) * cols + col]); }
+};
+
+__device__ int signed_nibble(const std::uint8_t* codes, std::size_t i) {
+  const int q = (codes[i / 2] >> (4 * (i & 1))) & 15;
+  return q < 8 ? q : q - 16;
+}
+
+struct GroupI4Rows {
+  const std::uint8_t* codes;
+  const __half* scales;
+  int rows, cols, group;
+  __device__ float operator()(int row, int col) const {
+    const float scale = __half2float(scales[std::size_t(col / group) * rows + row]);
+    return isfinite(scale) && scale > 0.f
+               ? float(signed_nibble(codes, std::size_t(row) * cols + col)) * scale
+               : CUDART_NAN_F;
+  }
+};
+
+template<class Load, Rotation Rot>
+__global__ void prepare_rows(Load load, __half* dst, int* exponents, int rows, int cols) {
   __shared__ float maxima[k_threads];
-  __shared__ float rotation[Rotate ? (k_threads / 16) * k_convrot_group16_smem_stride : 1];
+  __shared__ float rotation[Rot == Rotation::convrot256 ? (k_threads / 16) * k_convrot_group16_smem_stride : 1];
   for (int row = int(blockIdx.x); row < rows; row += int(gridDim.x)) {
     const std::size_t at = std::size_t(row) * cols;
     float maximum = 0.f;
     for (int col = threadIdx.x; col < cols; col += blockDim.x) {
-      const float v = widen(src[at + col]);
+      const float v = load(row, col);
       maximum = fmaxf(maximum, isfinite(v) ? fabsf(v) : CUDART_INF_F);
     }
     maxima[threadIdx.x] = maximum;
@@ -45,7 +70,7 @@ __global__ void prepare_rows(const T* src, __half* dst, int* exponents, int rows
     exp = max(exp - 11, 0);
     if (threadIdx.x == 0) exponents[row] = exp;
     const float scale = finite ? ldexpf(1.f, -exp) : CUDART_NAN_F;
-    if constexpr (Rotate) {
+    if constexpr (Rot == Rotation::convrot256) {
       const int lane = int(threadIdx.x) % 16, group = int(threadIdx.x) / 16;
       const unsigned mask = (group % 2) == 0 ? 0x0000ffffu : 0xffff0000u;
       float* sm = rotation + group * k_convrot_group16_smem_stride;
@@ -53,36 +78,67 @@ __global__ void prepare_rows(const T* src, __half* dst, int* exponents, int rows
         const auto off = at + g * 256 + lane * 16;
         float v[16];
 #pragma unroll
-        for (int j = 0; j < 16; ++j) v[j] = widen(src[off + j]) * scale;
+        for (int j = 0; j < 16; ++j) v[j] = load(row, g * 256 + lane * 16 + j) * scale;
         rotate_group16(v, sm, lane, mask);
 #pragma unroll
         for (int j = 0; j < 16; ++j) dst[off + j] = __float2half_rn(v[j]);
       }
+    } else if constexpr (Rot != Rotation::none) {
+      constexpr int group_size = int(Rot), lanes = group_size / 8;
+      const int lane = int(threadIdx.x) % lanes, group = int(threadIdx.x) / lanes;
+      for (int g = group; g < cols / group_size; g += k_threads / lanes) {
+        const int col = g * group_size + lane * 8;
+        float v[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) v[j] = load(row, col + j) * scale;
+        int4::detail::walsh_hadamard<group_size>(v, lane);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) dst[at + col + j] = __float2half_rn(v[j]);
+      }
     } else {
       for (int col = threadIdx.x; col < cols; col += blockDim.x)
-        dst[at + col] = __float2half_rn(widen(src[at + col]) * scale);
+        dst[at + col] = __float2half_rn(load(row, col) * scale);
     }
     __syncthreads();
   }
 }
 
-template<bool Rotate>
-void prepare(const void* src, cudaDataType type, __half* dst, int* exponents, int rows, int cols,
-             cudaStream_t stream) {
-  const int blocks = std::min(rows, 65535);
-  switch (type) {
-    case CUDA_R_32F: prepare_rows<float, Rotate><<<blocks, k_threads, 0, stream>>>(static_cast<const float*>(src), dst, exponents, rows, cols); break;
-    case CUDA_R_16F: prepare_rows<__half, Rotate><<<blocks, k_threads, 0, stream>>>(static_cast<const __half*>(src), dst, exponents, rows, cols); break;
-    case CUDA_R_16BF: prepare_rows<__nv_bfloat16, Rotate><<<blocks, k_threads, 0, stream>>>(static_cast<const __nv_bfloat16*>(src), dst, exponents, rows, cols); break;
-    default: throw std::invalid_argument("a16: unsupported floating input type");
-  }
+template<Rotation Rot, class Load>
+void prepare(Load load, __half* dst, int* exponents, int rows, int cols, cudaStream_t stream) {
+  prepare_rows<Load, Rot><<<std::min(rows, 65535), k_threads, 0, stream>>>(load, dst, exponents, rows, cols);
   CUDA_CHECK(cudaGetLastError());
 }
 
-__global__ void decode_i8(const std::int8_t* codes, __half* out, std::size_t count) {
+template<class T>
+void prepare_float(const T* src, Rotation rot, __half* dst, int* exponents, int rows, int cols, cudaStream_t stream) {
+  const FloatRows<T> load{src, cols};
+  switch (rot) {
+    case Rotation::none: return prepare<Rotation::none>(load,dst,exponents,rows,cols,stream);
+    case Rotation::convrot256: return prepare<Rotation::convrot256>(load,dst,exponents,rows,cols,stream);
+    case Rotation::walsh64: return prepare<Rotation::walsh64>(load,dst,exponents,rows,cols,stream);
+    case Rotation::walsh128: return prepare<Rotation::walsh128>(load,dst,exponents,rows,cols,stream);
+    case Rotation::walsh256: return prepare<Rotation::walsh256>(load,dst,exponents,rows,cols,stream);
+  }
+  throw std::invalid_argument("a16: invalid rotation");
+}
+
+void prepare_input(const void* src, cudaDataType type, Rotation rot, __half* dst, int* exponents,
+                   int rows, int cols, cudaStream_t stream) {
+  switch (type) {
+    case CUDA_R_32F: return prepare_float(static_cast<const float*>(src),rot,dst,exponents,rows,cols,stream);
+    case CUDA_R_16F: return prepare_float(static_cast<const __half*>(src),rot,dst,exponents,rows,cols,stream);
+    case CUDA_R_16BF: return prepare_float(static_cast<const __nv_bfloat16*>(src),rot,dst,exponents,rows,cols,stream);
+    default: throw std::invalid_argument("a16: unsupported floating input type");
+  }
+}
+
+template<bool Packed>
+__global__ void decode_integer(const std::uint8_t* codes, __half* out, std::size_t count) {
   for (std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-       i < count; i += std::size_t(gridDim.x) * blockDim.x)
-    out[i] = __int2half_rn(int(codes[i]));
+       i < count; i += std::size_t(gridDim.x) * blockDim.x) {
+    const int v = Packed ? signed_nibble(codes, i) : int(reinterpret_cast<const std::int8_t*>(codes)[i]);
+    out[i] = __int2half_rn(v);
+  }
 }
 
 __global__ void restore(float* y, const int* x_exp, const int* w_exp, const float* scale, const __nv_bfloat16* bias,
@@ -136,18 +192,40 @@ unsigned grid_for(std::size_t count) {
 
 bool float_type(cudaDataType type) { return type == CUDA_R_16F || type == CUDA_R_16BF || type == CUDA_R_32F; }
 
-void validate_weight(const Weight& w, cudaDataType type, bool execute) {
+Encoding encoding_of(cudaDataType type) {
+  switch (type) {
+    case CUDA_R_16F: return Encoding::f16;
+    case CUDA_R_16BF: return Encoding::bf16;
+    case CUDA_R_8I: return Encoding::i8;
+    default: throw std::invalid_argument("a16: unsupported weight type");
+  }
+}
+
+bool integer_rows(Encoding encoding) { return encoding == Encoding::i8 || encoding == Encoding::convrot_i4; }
+
+Rotation validate_weight(const Weight& w, Encoding encoding, bool execute) {
   if (w.rows <= 0 || w.cols <= 0 ||
-      (type != CUDA_R_16F && type != CUDA_R_16BF && type != CUDA_R_8I))
-    throw std::invalid_argument("a16: invalid weight shape or type");
-  if ((execute && type == CUDA_R_8I && !w.scale) || (type != CUDA_R_8I && w.scale))
-    throw std::invalid_argument("a16: INT8 requires per-output float scale");
-  if (w.w_scale || w.block_scale || w.rank || w.lora_up || w.lora_down || w.smooth_scale || w.group_size)
+      std::size_t(w.rows) * w.cols > std::numeric_limits<std::size_t>::max() / 16)
+    throw std::invalid_argument("a16: invalid weight shape");
+  if (w.block_scale || w.rank || w.lora_up || w.lora_down || w.smooth_scale)
     throw std::invalid_argument("a16: unsupported weight encoding");
-  if (w.hadamard != 0 && (type != CUDA_R_8I || w.hadamard != 256 || w.cols % 256 != 0))
-    throw std::invalid_argument("a16: H256 requires INT8 and K divisible by 256");
-  if (std::size_t(w.rows) * w.cols > std::numeric_limits<std::size_t>::max() / 16)
-    throw std::invalid_argument("a16: weight exceeds addressable size");
+  if (execute && !w.codes) throw std::invalid_argument("a16: null weight");
+  if (encoding == Encoding::group_i4) {
+    if (w.scale || (execute && !w.w_scale) || w.hadamard ||
+        (w.group_size != 64 && w.group_size != 128 && w.group_size != 256) || w.cols % w.group_size)
+      throw std::invalid_argument("a16: invalid groupwise INT4 layout");
+    return static_cast<Rotation>(w.group_size);
+  }
+  if (w.w_scale || w.group_size || (!integer_rows(encoding) && w.scale) ||
+      (execute && integer_rows(encoding) && !w.scale))
+    throw std::invalid_argument("a16: invalid per-output scale layout");
+  if (encoding == Encoding::convrot_i4 && w.hadamard != 256)
+    throw std::invalid_argument("a16: packed ConvRot INT4 requires explicit H256");
+  if (w.hadamard != 0 && (!integer_rows(encoding) || w.hadamard != 256 || w.cols % 256))
+    throw std::invalid_argument("a16: invalid H256");
+  if (encoding != Encoding::f16 && encoding != Encoding::bf16 && !integer_rows(encoding))
+    throw std::invalid_argument("a16: unknown encoding");
+  return w.hadamard ? Rotation::convrot256 : Rotation::none;
 }
 
 void validate_run(const PreparedWeight& w, const Run& a) {
@@ -160,29 +238,40 @@ void validate_run(const PreparedWeight& w, const Run& a) {
 
 }
 
-PreparedWeight prepare_weight(Bump& storage, const Weight& w, cudaDataType type, cudaStream_t stream) {
-  validate_weight(w, type, storage.base != nullptr);
-  const bool i8 = type == CUDA_R_8I;
+PreparedWeight prepare_weight(Bump& storage, const Weight& w, Encoding encoding, cudaStream_t stream) {
+  const auto rotation = validate_weight(w,encoding,storage.base != nullptr);
+  const bool integer = integer_rows(encoding);
   const auto count = std::size_t(w.rows) * w.cols;
   auto* codes = storage.alloc<__half>(count);
-  auto* exponents = i8 ? nullptr : storage.alloc<int>(w.rows);
-  auto* scale = i8 ? storage.alloc<float>(w.rows) : nullptr;
+  auto* exponents = integer ? nullptr : storage.alloc<int>(w.rows);
+  auto* scale = integer ? storage.alloc<float>(w.rows) : nullptr;
   auto* bias = storage.alloc<__nv_bfloat16>(w.rows);
   PreparedWeight out{.codes=codes,.exponents=exponents,.scale=scale,.bias=w.bias ? bias : nullptr,
-                     .rows=w.rows,.cols=w.cols,.hadamard=w.hadamard,.source_type=type,.stream=stream};
+                     .rows=w.rows,.cols=w.cols,.rotation=rotation,.encoding=encoding,.stream=stream};
   if (!storage.base) return out;
-  if (!w.codes) throw std::invalid_argument("a16: null weight");
   CUDA_CHECK(cudaGetDevice(&out.device));
-  if (i8) {
-    decode_i8<<<grid_for(count), k_threads, 0, stream>>>(static_cast<const std::int8_t*>(w.codes), codes, count);
+  if (integer) {
+    const auto* src = static_cast<const std::uint8_t*>(w.codes);
+    if (encoding == Encoding::convrot_i4)
+      decode_integer<true><<<grid_for(count),k_threads,0,stream>>>(src,codes,count);
+    else
+      decode_integer<false><<<grid_for(count),k_threads,0,stream>>>(src,codes,count);
     CUDA_CHECK(cudaGetLastError());
-    CUDA_CHECK(cudaMemcpyAsync(scale, w.scale, std::size_t(w.rows)*sizeof(float), cudaMemcpyDeviceToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(scale,w.scale,std::size_t(w.rows)*sizeof(float),cudaMemcpyDeviceToDevice,stream));
+  } else if (encoding == Encoding::group_i4) {
+    prepare<Rotation::none>(GroupI4Rows{static_cast<const std::uint8_t*>(w.codes),w.w_scale,w.rows,w.cols,w.group_size},
+                           codes,exponents,w.rows,w.cols,stream);
   } else {
-    prepare<false>(w.codes, type, codes, exponents, w.rows, w.cols, stream);
+    prepare_input(w.codes,encoding == Encoding::f16 ? CUDA_R_16F : CUDA_R_16BF,Rotation::none,
+                  codes,exponents,w.rows,w.cols,stream);
   }
   if (w.bias)
-    CUDA_CHECK(cudaMemcpyAsync(bias, w.bias, std::size_t(w.rows)*sizeof(*bias), cudaMemcpyDeviceToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(bias,w.bias,std::size_t(w.rows)*sizeof(*bias),cudaMemcpyDeviceToDevice,stream));
   return out;
+}
+
+PreparedWeight prepare_weight(Bump& storage, const Weight& w, cudaDataType type, cudaStream_t stream) {
+  return prepare_weight(storage,w,encoding_of(type),stream);
 }
 
 void multiply(Bump& scratch, const PreparedWeight& w, const Run& a, cudaStream_t stream) {
@@ -194,7 +283,7 @@ void multiply(Bump& scratch, const PreparedWeight& w, const Run& a, cudaStream_t
   auto* x_exp = scratch.alloc<int>(chunk);
   auto* workspace = scratch.alloc(k_workspace_bytes);
   if (!scratch.base) return;
-  if (!a.x || !a.y || !w.codes || (w.source_type == CUDA_R_8I ? !w.scale : !w.exponents))
+  if (!a.x || !a.y || !w.codes || (integer_rows(w.encoding) ? !w.scale : !w.exponents))
     throw std::invalid_argument("a16: null operand or unprepared weight");
   int device = -1;
   CUDA_CHECK(cudaGetDevice(&device));
@@ -208,8 +297,7 @@ void multiply(Bump& scratch, const PreparedWeight& w, const Run& a, cudaStream_t
     const int m = std::min(chunk, a.rows - row);
     const auto* src = static_cast<const std::byte*>(a.x) + std::size_t(row)*k*elem;
     auto* y = a.y + std::size_t(row)*n;
-    if (w.hadamard == 256) prepare<true>(src, a.x_type, x, x_exp, m, k, stream);
-    else prepare<false>(src, a.x_type, x, x_exp, m, k, stream);
+    prepare_input(src,a.x_type,w.rotation,x,x_exp,m,k,stream);
     const auto bits = reinterpret_cast<std::uintptr_t>(w.codes) | reinterpret_cast<std::uintptr_t>(x) |
                       reinterpret_cast<std::uintptr_t>(y);
     const auto alignment = std::uint32_t(std::min<std::uintptr_t>(16, bits & (0 - bits)));
@@ -227,7 +315,7 @@ void multiply(Bump& scratch, const PreparedWeight& w, const Run& a, cudaStream_t
 }
 
 void multiply(Bump& scratch, const Args& a, cudaStream_t stream) {
-  validate_weight(a.w,a.w_type,scratch.base != nullptr);
+  validate_weight(a.w,encoding_of(a.w_type),scratch.base != nullptr);
   const Run run{.x=a.x,.y=a.y,.rows=a.rows,.x_type=a.x_type,.chunk_rows=a.chunk_rows};
   validate_run({.rows=a.w.rows,.cols=a.w.cols},run);
   if (a.rows == 0) return;

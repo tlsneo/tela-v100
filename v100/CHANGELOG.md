@@ -91,3 +91,8 @@
 
 - 实测350个Qwen packed INT4 H256 metadata/shape/scale，全scale有限正数；明确Comfy rowwise、Tela native Walsh groupwise与Qwen内部W4G32不可混用。NVFP4使用Tela本地E2M1/UE4M3合同；FP8软件解码不假设SM70 FP8硬件。[记录](features/I03.1-codec-contract.md)、[实测](benchmarks/2026-12-05-I03.1-codec-contract.md)。
 - 未找到独立native INT4/NVFP4/FP8 checkpoint；后续真实验证须区分本机Qwen INT4原件与合成/真实权重派生测试。I03.2–I03.6待完成，19项一级任务。
+
+## 2026-12-05 — I03.2: signed INT4 A16
+
+- 同一A16权重准备/计算框架明确区分regular H256 rowwise和native Walsh group64/128/256；复用现有Walsh helper，不编译现代PTX，FP32 scale/half decode及FP32输出。六组实际V100通过，512个码值/全部256字节组合检查，两个生产shape实际Lt HMMA，I02三项回归通过，ptxas 21入口零spill、perf-lint 0。[实现](features/I03.2-int4-a16.md)、[实测](benchmarks/2026-12-05-I03.2-int4-a16.md)。
+- 仅合成矩阵；初始重复码值测试存在消减导致抽样行相对误差超门限，改用全字节覆盖加异质码值，门限不变。native smooth/SVD和真实权重验收待I03.5/6。I03.3–I03.6剩余。

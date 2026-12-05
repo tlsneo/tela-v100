@@ -20,6 +20,8 @@
 
 | 2026-12-05 | [I03.1 codec contract](2026-12-05-I03.1-codec-contract.md) | 真实Qwen INT4 scale及checkpoint inventory，只读CPU调查 |
 
+| 2026-12-05 | [I03.2 INT4](2026-12-05-I03.2-int4-a16.md) | 真实H3/Qwen shape、signed nibble、Walsh/ConvRot，合成数据 |
+
 ## 比较规则
 
 - 固定硬件、实际 GPU/rank 绑定、驱动、工具链、代码 commit、权重及输入、计算精度、通信策略、采样与输出规格；不混合模型、分辨率、蒸馏/步数或 cold/warm 比较。
