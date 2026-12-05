@@ -36,6 +36,7 @@
 
 | 2026-12-05 | [I04.2 D64/72/GQA](2026-12-05-I04.2-gqa-strides.md) | 原生多维度、GQA、stride/padding/wide-range与生产shape |
 | 2026-12-05 | [I04.3 mask/LSE](2026-12-05-I04.3-mask-lse.md) | 因果、区间、prefix、空分片、FP32 LSE及单卡分片合并 |
+| 2026-12-05 | [I04.4 norm/RoPE](2026-12-05-I04.4-norm-rope.md) | FP32归一化、QKV准备、V缩放和恢复、生产shape |
 
 ## 比较规则
 

@@ -1,4 +1,5 @@
-add_library(h3_kernels STATIC src/kernels/linear/blas.cpp src/kernels/linear/a16.cu src/kernels/attn/volta.cu)
+add_library(h3_kernels STATIC src/kernels/linear/blas.cpp src/kernels/linear/a16.cu src/kernels/attn/volta.cu
+  src/kernels/norm/f32.cu src/kernels/attn/volta_prepare.cu)
 target_link_libraries(h3_kernels PUBLIC h3_core CUDA::cublasLt)
 
 add_library(h3_nn STATIC src/nn/linear_a16.cpp src/nn/mlp_a16.cpp src/nn/tensor.cpp)
@@ -19,6 +20,7 @@ if(H3_TESTS)
     tests/l0/gpu_read.cpp
     tests/l0/kernels_dense_gemm.cu
     tests/l0/kernels_attn_volta.cu
+    tests/l0/kernels_volta_prepare.cu
     tests/l0/nn_linear_a16.cu
     tests/l0/nn_a16_epilogue.cu
     tests/l0/nn_a16_chunk.cu
