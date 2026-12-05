@@ -18,6 +18,8 @@
 
 | 2026-12-05 | [I02.6 real Ref2VA](2026-12-05-I02.6-real-ref2va.md) | 50主Block/200 INT8投影/8大矩阵HMMA实测及干净回归；[逐投影CSV](2026-12-05-I02.6-real-ref2va.csv) |
 
+| 2026-12-05 | [I03.1 codec contract](2026-12-05-I03.1-codec-contract.md) | 真实Qwen INT4 scale及checkpoint inventory，只读CPU调查 |
+
 ## 比较规则
 
 - 固定硬件、实际 GPU/rank 绑定、驱动、工具链、代码 commit、权重及输入、计算精度、通信策略、采样与输出规格；不混合模型、分辨率、蒸馏/步数或 cold/warm 比较。

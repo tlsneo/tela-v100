@@ -74,6 +74,19 @@ I02 六个子任务均已验收并完成；不再计入一级剩余任务。使�
 | I02.6 | **完成**：真实 Ref2VA INT8 权重与生产 shape 验收 | 200/200投影、12800抽样输出、8/8大矩阵HMMA、干净构建13通过/2跳过；[记录](features/I02.6-real-ref2va.md)；完整Block待I05 |
 
 
+## I03 — Low-bit A16 implementation
+
+I03 细化为六个独立子任务（不增加一级任务总数）。
+
+| ID | 内容 | 验收 |
+|---|---|---|
+| I03.1 | **完成**：真实格式与布局合同 | 350个真实Qwen W4元数据、FP32 scale；Tela native INT4/NVFP4源合同，[记录](features/I03.1-codec-contract.md) |
+| I03.2 | INT4 W4A16 | 显式 regular H256 rowwise 与 Walsh groupwise；全码值/真实Qwen shape与FP64参考 |
+| I03.3 | NVFP4 W4A16 | E2M1、UE4M3、全局scale、H16与尾block；实际H3 shape |
+| I03.4 | FP8 W8A16 | E4M3FN/E5M2软件解码、非有限与尺度恢复；实际shape |
+| I03.5 | Smooth Scale、SVDQuant与LoRA | native prepared布局、原输入域D_eff、低秩/外部分支叠加，分块与测量一致 |
+| I03.6 | 真实权重、性能及全量回归 | Qwen真实350个W4投影；实际native INT4/NVFP4/FP8权重若缺失，明确记录阻塞；不可把合成/转换夹具当作独立真实checkpoint |
+
 ## 执行顺序
 
 I01 → I02（原 Ref2VA INT8 真实权重）→ I03 / I04 → I05 / I06 → I07 / I08 / I09 → I10 / I11 / I12 → I13。R07、R12V、R11V、R13、R15 等按依赖独立推进。不要等到高级融合/稀疏优化才建立基础正确性。
@@ -99,7 +112,7 @@ I01 → I02（原 Ref2VA INT8 真实权重）→ I03 / I04 → I05 / I06 → I07
 
 ## 当前下一步
 
-I03：保留原编码语义，逐个实现 INT4/NVFP4/FP8 codec、Smooth Scale/Hadamard/SVDQuant 与 A16 计算，针对实际权重先补齐 R12V/R10V 所需证据；I04 可按 R11V 独立推进。I02 已完成，剩余19项一级任务。M2 仍待 I03。
+I03.2：实现明确区分的 signed INT4 rowwise regular-H256 和 native groupwise Walsh A16；I03.1 已完成，I03.2–I03.6 待完成，19项一级任务。
 
 ## 任务完成记录约定
 

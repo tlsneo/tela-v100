@@ -86,3 +86,8 @@
 
 - 新增真实checkpoint L1，按原loader dtype/shape/scale/H256合同只读验证50主Block、200投影，FP64原域抽样12800个输出，最大单投影相对L2 0.000571790846、最大抽样行0.000825714338；8组生产shape全部HMMA算法标志，warm/cold实测及显存预算。[实现及验收](features/I02.6-real-ref2va.md)、[报告](benchmarks/2026-12-05-I02.6-real-ref2va.md)、[逐投影CSV](benchmarks/2026-12-05-I02.6-real-ref2va.csv)。
 - 全新SM70 53步，13测试通过/2缺fixture跳过/0失败；SM86相关9对象编译通过；ptxas 10入口零spill，perf-lint 0。I02六子任务完成，剩19项；M2待I03。合成activation+真实权重，不是完整Block或生成；HMMA为所执行Lt算法能力标志，不是硬件计数器。完整loader、实际LoRA文件、其他模型、现代运行及跨步缓存待对应任务。
+
+## 2026-12-05 — I03.1: low-bit format contracts
+
+- 实测350个Qwen packed INT4 H256 metadata/shape/scale，全scale有限正数；明确Comfy rowwise、Tela native Walsh groupwise与Qwen内部W4G32不可混用。NVFP4使用Tela本地E2M1/UE4M3合同；FP8软件解码不假设SM70 FP8硬件。[记录](features/I03.1-codec-contract.md)、[实测](benchmarks/2026-12-05-I03.1-codec-contract.md)。
+- 未找到独立native INT4/NVFP4/FP8 checkpoint；后续真实验证须区分本机Qwen INT4原件与合成/真实权重派生测试。I03.2–I03.6待完成，19项一级任务。

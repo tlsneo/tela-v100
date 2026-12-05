@@ -66,3 +66,5 @@ I01.6 更新：I01 foundation已完成，修复core_io脏页导致的冷缓存�
 - 多卡：edge-dit C++ collective、Raylight H3 token/head padding、YunChang Ring/LSE、NCCL tests。既有 ComfyUI 4+2 历史成功不代表 Tela Ulysses6 已通过。
 - 内存：保留 CUDA VMM，按 CPU DRAM/每 GPU 预算；SP 与权重分片独立，比较 replicated/local-sharded/global-sharded/streaming。
 - 所有复用代码必须先固定上游 URL/commit/file/license，保留版权与 NOTICE；不把 GPL 代码直接复制到 Apache 2.0 项目。旧路径、外部依赖及所有实际运行限制按任务继续核查。
+
+I03.1 更新：Qwen3-VL 原packed INT4 350/350 元数据、形状和实际scale检查通过；所有scale在0.00018745601119007915–0.17127051949501038之间。该格式不等于Tela native signed groupwise Walsh INT4或Qwen W4G32。未在已检查本机权重中找到native SVDQuant、NVFP4或FP8独立checkpoint。具体支持边界见 [I03.1格式合同](features/I03.1-codec-contract.md)。
