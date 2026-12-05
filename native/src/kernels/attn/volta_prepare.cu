@@ -36,7 +36,7 @@ __global__ void peak_values(Prepare a) {
   float peak=0.f;
   for(int i=threadIdx.x;i<k_v_rows*a.dim;i+=k_threads) {
     const int row=begin+i/a.dim;
-    if(row<a.rows)peak=fmaxf(peak,fabsf(a.qkv[std::size_t(row)*width+offset+i%a.dim]));
+    if(row<a.valid_keys)peak=fmaxf(peak,fabsf(a.qkv[std::size_t(row)*width+offset+i%a.dim]));
   }
   peak=warp_max(peak);
   if(threadIdx.x%32==0)atomicMax(reinterpret_cast<unsigned*>(a.v_peak+h),__float_as_uint(peak));
@@ -54,6 +54,10 @@ __global__ void pack_qk(Prepare a) {
   const bool query=h<a.heads;
   const auto* weight=query?a.q_norm:a.k_norm;
   auto* dst=query?a.q+(std::size_t(row)*a.heads+h)*D:a.k+(std::size_t(row)*a.kv_heads+h-a.heads)*D;
+  if(row>=(query?a.valid_queries:a.valid_keys)) {
+    for(int c=lane;c<D;c+=32)dst[c]=__float2half_rn(0.f);
+    return;
+  }
   float peak=0.f;
   for(int c=lane;c<D;c+=32)peak=fmaxf(peak,fabsf(src[c]));
   peak=fmaxf(warp_max(peak),sqrtf(a.eps));
@@ -80,6 +84,7 @@ __global__ void pack_v(Prepare a) {
   const int width=a.kv_heads*a.dim;
   if(i>=std::size_t(a.rows)*width)return;
   const int row=int(i/width),col=int(i%width),h=col/a.dim;
+  if(row>=a.valid_keys){a.v[i]=__float2half_rn(0.f);return;}
   const int total=(a.heads+2*a.kv_heads)*a.dim;
   const float v=a.qkv[std::size_t(row)*total+(a.heads+a.kv_heads)*a.dim+col];
   a.v[i]=__float2half_rn(v/value_scale(a.v_peak[h]));
@@ -106,7 +111,8 @@ bool aligned(const T* p){return reinterpret_cast<std::uintptr_t>(p)%alignof(T)==
 
 void validate(const Prepare& a,bool execute) {
   shape(a.rows,a.heads,a.kv_heads,a.dim);
-  if(a.rope_pairs<0||a.rope_pairs>a.dim/2||!std::isfinite(a.eps)||a.eps<=0.f)
+  if(a.rope_pairs<0||a.rope_pairs>a.dim/2||!std::isfinite(a.eps)||a.eps<=0.f||
+     a.valid_queries< -1||a.valid_queries>a.rows||a.valid_keys< -1||a.valid_keys>a.rows)
     throw std::invalid_argument("Volta QKV: invalid normalization or RoPE");
   if(!execute)return;
   if(!a.qkv||!a.q||!a.k||!a.v||!a.v_peak||(a.rope_pairs&&!a.rope)||
@@ -123,8 +129,11 @@ void validate(const Prepare& a,bool execute) {
       throw std::invalid_argument("Volta QKV: overlapping storage");
 }
 
-void prepare(const Prepare& a,cudaStream_t stream) {
-  validate(a,true);
+void prepare(const Prepare& input,cudaStream_t stream) {
+  validate(input,true);
+  auto a=input;
+  if(a.valid_queries<0)a.valid_queries=a.rows;
+  if(a.valid_keys<0)a.valid_keys=a.rows;
   CUDA_CHECK(cudaMemsetAsync(a.v_peak,0,std::size_t(a.kv_heads)*sizeof(float),stream));
   peak_values<<<dim3(1+(a.rows-1)/k_v_rows,a.kv_heads),k_threads,0,stream>>>(a);
   CUDA_CHECK(cudaGetLastError());

@@ -141,3 +141,8 @@
 
 - FP32 scaled RMS/centered norm、AdaNorm广播/区间，H3 QKV布局、BF16权重与48对split-half RoPE矩阵、FP16 Q/K/V及每KV head动态V缩放与FP32 O恢复。9组实机与3个实际Attention恢复路径，Norm相对L2最大6.94e-8；生产4096×5376 Norm约0.4253ms、4096×56×128 QKV prep约1.2080ms。8个CUDA入口零spill，SM86编译及perf-lint通过。[实现](features/I04.4-norm-rope.md)、[实测](benchmarks/2026-12-05-I04.4-norm-rope.md)。
 - I04.5–6待完成，18项一级任务；真实checkpoint集成与完整模型尚未验收。
+
+## 2026-12-05 — I04.5: FP32 NN integration
+
+- 新增nn::NormF32/AttentionF32，组合A16 QKV、Q/K RMS/RoPE、native dense attention、V恢复、out投影、分段gate/residual与现有FP32 SwiGLU MLP；Ctx measure/replay一致，拒绝未支持的sparse/reuse plan。独立有效长度隔离Q/K/V padding及V peak。3组V100实测，合成H3 4096×5376、H56/D128、FF14336为65.4694ms，相对L2 1.58e-6（3行全部列）；6个更新CUDA入口零spill，SM86 3对象、lint0。[实现](features/I04.5-nn-f32.md)、[实测](benchmarks/2026-12-05-I04.5-nn-f32.md)。
+- I04.6真实权重与最终回归待完成；18项一级任务。不是实际模型Block或完整推理。

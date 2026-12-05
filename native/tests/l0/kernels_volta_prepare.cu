@@ -214,6 +214,31 @@ void prepare_test(int rows,int heads,int kv,int d,int pairs,bool wide,cudaStream
   check::require(max_rel<.003,"restored attention reference mismatch");
 }
 
+void padding_test(cudaStream_t stream) {
+  constexpr int rows=4,heads=2,kv=1,d=64,width=(heads+2*kv)*d;
+  std::vector<float> x(rows*width,1.f);
+  for(int r=2;r<rows;++r)
+    for(int c=heads*d;c<width;++c)x[r*width+c]=c<(heads+kv)*d?NAN:1e30f;
+  for(int c=0;c<heads*d;++c)x[3*width+c]=NAN;
+  auto carve=[&](Bump& b){
+    return va::Prepare{.qkv=b.alloc<float>(x.size()),.q=b.alloc<__half>(rows*heads*d),
+      .k=b.alloc<__half>(rows*kv*d),.v=b.alloc<__half>(rows*kv*d),.v_peak=b.alloc<float>(kv),
+      .rows=rows,.heads=heads,.kv_heads=kv,.dim=d,.valid_queries=3,.valid_keys=2};
+  };
+  auto bm=Bump::measure();carve(bm);Arena mem;mem.resize(bm.bytes());
+  auto b=Bump::over(mem.at(0),mem.capacity());const auto a=carve(b);
+  upload(const_cast<float*>(a.qkv),x);va::prepare(a,stream);gpu::sync_download(stream);
+  check::require(download(a.v_peak,kv)[0]==1.f,"padding contaminated V scale");
+  const auto q=download(a.q,rows*heads*d),k=download(a.k,rows*kv*d),v=download(a.v,rows*kv*d);
+  for(int i=0;i<rows*heads*d;++i)
+    check::require(i<3*heads*d?std::abs(float(q[i])-1.f)<.001f:float(q[i])==0.f,"invalid padded Q");
+  for(int i=0;i<rows*kv*d;++i) {
+    check::require(i<2*kv*d?std::abs(float(k[i])-1.f)<.001f:float(k[i])==0.f,"invalid padded K");
+    check::require(float(v[i])==(i<2*kv*d?32768.f:0.f),"invalid padded V");
+  }
+  std::puts("prepare independent valid lengths: NaN/1e30 padding isolated PASS");
+}
+
 }
 
 int main(){return check::run("kernels_volta_prepare",[]{
@@ -231,4 +256,5 @@ int main(){return check::run("kernels_volta_prepare",[]{
   prepare_test(23,4,4,72,18,true,stream);
   prepare_test(67,8,4,128,48,true,stream);
   prepare_test(4096,56,56,128,48,false,stream);
+  padding_test(stream);
 });}

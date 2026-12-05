@@ -170,6 +170,8 @@ add_library(h3_nn STATIC
   src/nn/linear.cpp
   src/nn/linear_a16.cpp
   src/nn/mlp_a16.cpp
+  src/nn/norm_f32.cpp
+  src/nn/attention_f32.cpp
   src/nn/tensor.cpp
   src/nn/mlp.cpp
 )

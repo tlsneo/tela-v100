@@ -15,6 +15,7 @@ struct Prepare {
   const __nv_bfloat16 *q_norm = nullptr, *k_norm = nullptr, *rope = nullptr;
   int rows = 0, heads = 0, kv_heads = 0, dim = 128, rope_pairs = 0;
   float eps = 1e-6f;
+  int valid_queries = -1, valid_keys = -1;
 };
 
 void validate(const Prepare& a,bool execute);
