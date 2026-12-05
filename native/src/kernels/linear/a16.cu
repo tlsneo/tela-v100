@@ -61,13 +61,27 @@ void prepare(const void* src, cudaDataType type, __half* dst, int* exponents, in
   CUDA_CHECK(cudaGetLastError());
 }
 
-__global__ void restore(float* y, const int* x_exp, const int* w_exp, const __nv_bfloat16* bias,
+__global__ void decode_i8(const std::int8_t* codes, __half* out, std::size_t count) {
+  for (std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < count; i += std::size_t(gridDim.x) * blockDim.x)
+    out[i] = __int2half_rn(int(codes[i]));
+}
+
+__global__ void restore(float* y, const int* x_exp, const int* w_exp, const float* scale, const __nv_bfloat16* bias,
                         int rows, int cols) {
   const std::size_t count = std::size_t(rows) * cols;
   for (std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
        i < count; i += std::size_t(gridDim.x) * blockDim.x) {
     const int row = int(i / cols), col = int(i % cols);
-    float v = ldexpf(y[i], x_exp[row] + w_exp[col]);
+    float v;
+    if (scale) {
+      int exp = 0;
+      const float s = scale[col];
+      const float mantissa = frexpf(s, &exp);
+      v = isfinite(s) && s > 0.f ? ldexpf(y[i] * mantissa, x_exp[row] + exp) : CUDART_NAN_F;
+    } else {
+      v = ldexpf(y[i], x_exp[row] + w_exp[col]);
+    }
     if (bias) v += __bfloat162float(bias[col]);
     y[i] = v;
   }
@@ -77,9 +91,11 @@ bool float_type(cudaDataType type) { return type == CUDA_R_16F || type == CUDA_R
 
 void validate(const Args& a) {
   if (a.rows < 0 || a.w.rows <= 0 || a.w.cols <= 0 || !float_type(a.x_type) ||
-      (a.w_type != CUDA_R_16F && a.w_type != CUDA_R_16BF))
+      (a.w_type != CUDA_R_16F && a.w_type != CUDA_R_16BF && a.w_type != CUDA_R_8I))
     throw std::invalid_argument("a16: invalid shape or type");
-  if (a.w.scale || a.w.w_scale || a.w.block_scale || a.w.rank || a.w.lora_up ||
+  if ((a.w_type == CUDA_R_8I) != (a.w.scale != nullptr))
+    throw std::invalid_argument("a16: INT8 requires per-output float scale");
+  if (a.w.w_scale || a.w.block_scale || a.w.rank || a.w.lora_up ||
       a.w.lora_down || a.w.smooth_scale || a.w.group_size || a.w.hadamard)
     throw std::invalid_argument("a16: unsupported weight encoding");
   constexpr auto limit = std::numeric_limits<std::size_t>::max() / 16;
@@ -97,18 +113,25 @@ void multiply(Bump& scratch, const Args& a, cudaStream_t stream) {
   auto* x = scratch.alloc<__half>(std::size_t(m) * k);
   auto* w = scratch.alloc<__half>(std::size_t(n) * k);
   auto* x_exp = scratch.alloc<int>(m);
-  auto* w_exp = scratch.alloc<int>(n);
+  auto* w_exp = a.w_type == CUDA_R_8I ? nullptr : scratch.alloc<int>(n);
   auto* workspace = scratch.alloc(k_workspace_bytes);
   if (!scratch.base) return;
   if (!a.x || !a.y || !a.w.codes) throw std::invalid_argument("a16: null operand");
   prepare(a.x, a.x_type, x, x_exp, m, k, stream);
-  prepare(a.w.codes, a.w_type, w, w_exp, n, k, stream);
+  if (a.w_type == CUDA_R_8I) {
+    const auto count = std::size_t(n) * k;
+    decode_i8<<<unsigned(std::min((count + k_threads - 1) / k_threads, std::size_t(65535))), k_threads, 0, stream>>>(
+        static_cast<const std::int8_t*>(a.w.codes), w, count);
+    CUDA_CHECK(cudaGetLastError());
+  } else {
+    prepare(a.w.codes, a.w_type, w, w_exp, n, k, stream);
+  }
   dense_gemm({.w = w, .x = x, .y = a.y, .m = m, .n = n, .k = k,
               .ab_type = CUDA_R_16F, .cd_type = CUDA_R_32F, .compute = CUBLAS_COMPUTE_32F,
               .min_align = 16, .workspace = workspace, .workspace_bytes = k_workspace_bytes}, stream);
   const auto count = std::size_t(m) * n;
   restore<<<unsigned(std::min((count + k_threads - 1) / k_threads, std::size_t(65535))), k_threads, 0, stream>>>(
-      a.y, x_exp, w_exp, a.w.bias, m, n);
+      a.y, x_exp, w_exp, a.w.scale, a.w.bias, m, n);
   CUDA_CHECK(cudaGetLastError());
 }
 

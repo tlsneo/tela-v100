@@ -61,3 +61,8 @@
 
 - 新增共享 A16 计算与 nn::Linear FP32 overload，保留原 BF16/现代后端；实际 V100 四组测试、两组H3生产shape通过，ptxas零spill，perf-lint 0违规。[实现](features/I02.1-w16a16.md)、[实测](benchmarks/2026-12-05-I02.1-w16a16.md)。
 - I02.2–I02.6 及20项一级任务待完成；下一步I02.2。尚无真实权重/完整模型/现代GPU运行验收。
+
+## 2026-12-05 — I02.2: plain INT8 A16
+
+- INT8码值精确转half、FP32 dot后恢复每输出行scale、加bias；三组GPU实测与W16回归通过，ptxas零spill，perf-lint 0违规。[实现](features/I02.2-w8a16.md)、[实测](benchmarks/2026-12-05-I02.2-w8a16.md)。
+- H256尚未启用，真实H3加载/执行不能使用普通INT8路径。I02.3–I02.6 待完成，下一步I02.3。

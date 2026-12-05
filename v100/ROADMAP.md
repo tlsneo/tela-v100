@@ -67,7 +67,7 @@ I02 当前实施中；以下子任务不重复计入20项一级任务。使用�
 | ID | 内容 | 验收 |
 |---|---|---|
 | I02.1 | **完成**：FP16/BF16 A16计算、FP32恢复 | 实际V100、2个H3 shape、FP64对照、零spill；[记录](features/I02.1-w16a16.md) |
-| I02.2 | W8A16：INT8 解码、每输出行 scale | signed code/scale 完整、plain INT8 与 FP32 reference |
+| I02.2 | **完成**：普通 INT8 signed codes / FP32 scale | 三组实机测试，QKV真实shape、零spill；[记录](features/I02.2-w8a16.md) |
 | I02.3 | H256 ConvRot、动态 activation 缩放与非有限值合同 | 正交变换域等价、极端范围、无重复旋转 |
 | I02.4 | FP32 epilogue、residual/gate/SwiGLU | bias/scale 后正确 gate 与 residual，宽范围 MLP；LoRA 不静默丢弃 |
 | I02.5 | 分块执行、显式 prepared weight 复用 | 同一权重跨 token chunk 解码一次，预算、生命周期及缓存失效可控 |
@@ -99,7 +99,7 @@ I01 → I02（原 Ref2VA INT8 真实权重）→ I03 / I04 → I05 / I06 → I07
 
 ## 当前下一步
 
-I02.2：INT8 signed code 解码、每输出行 scale；I02.1 已验，I02.2–I02.6 仍待完成，20项一级任务不变。
+I02.3：H256 ConvRot、动态缩放与非有限值合同；I02.1–I02.2 已完成，I02.3–I02.6 待完成，20项一级任务不变。
 
 ## 任务完成记录约定
 
