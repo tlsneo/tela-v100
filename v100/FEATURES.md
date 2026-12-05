@@ -9,7 +9,7 @@
 | ID | 特性 | 状态 | 目标/限制 |
 |---|---|---|---|
 | I01 | POWER9 / CUDA12.4 SM70 构建与 capability | VERIFIED | 六子任务全部完成；限当前foundation库、GEMM、内存/设备及适用测试。见 [最终验收](features/I01.6-regression.md)；完整推理、现代GPU运行仍未支持/未验 |
-| I02 | W16A16 / W8A16 | PLANNED | BF16/INT8 存储、H256、FP16 GEMM、FP32 output/epilogue、动态缩放 |
+| I02 | W16A16 / W8A16 | IN_PROGRESS | I02.1 [W16A16已验](features/I02.1-w16a16.md)；I02.2–I02.6 待完成；不启用完整推理 |
 | I03 | W4A16 / NVFP4 / FP8 / SVDQuant | PLANNED | 原格式 codec、Smooth Scale、Hadamard、低秩及 LoRA 数学不丢失 |
 | I04 | Volta Dense Attention | PLANNED | D128、FP16 QKV、FP32 stats、Norm/RoPE、有效长度、可选 LSE |
 | I05 | 标准 H3 DiT | PLANNED | 单 Block、固定 seed、真实最小生成及逐层对照 |

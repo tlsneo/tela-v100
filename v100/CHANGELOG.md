@@ -56,3 +56,8 @@
 - core_io fixture先flush/fsync再驱逐缓存，保留冷/热、parity、worker异常及pageable fallback断言；修复layout.cpp既有GCC12字符串警告，按编译能力选择warning选项。
 - 新SM70构建40/40、5静态库/11测试，9通过/2缺fixture跳过/0失败，4个GPU L0均通过，零编译警告/错误匹配。core_io冷/热12切片各74613074字节逐字节一致，Pinned上传和低RAM回退通过；SM86相关28步/4CPU通过。perf-lint 0违规。[验收](features/I01.6-regression.md)、[实测](benchmarks/2026-12-05-I01.6-foundation-regression.md)。
 - I01.1–I01.6 独立提交全部完成，M1达成；剩余20项一级任务。完整模型、现代GPU运行及两个上游fixture相关测试仍未验，未声称端到端生成或速度提升。下一步I02（真实W8A16/W16A16）。
+
+## 2026-12-05 — I02.1: W16A16 FP32 production path
+
+- 新增共享 A16 计算与 nn::Linear FP32 overload，保留原 BF16/现代后端；实际 V100 四组测试、两组H3生产shape通过，ptxas零spill，perf-lint 0违规。[实现](features/I02.1-w16a16.md)、[实测](benchmarks/2026-12-05-I02.1-w16a16.md)。
+- I02.2–I02.6 及20项一级任务待完成；下一步I02.2。尚无真实权重/完整模型/现代GPU运行验收。

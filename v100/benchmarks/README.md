@@ -10,6 +10,7 @@
 | 2026-12-05 | [I01.4 DenseGemm](2026-12-05-I01.4-dense-gemm.md) | Tela 生产 GEMM 两轮实测、H3维度、FP32输出、stride/alpha/beta；非完整推理 |
 | 2026-12-05 | [I01.5 memory](2026-12-05-I01.5-memory.md) | CPU-only NUMA预算、单/双节点绑定、六卡实际资源归属与显存回收 |
 | 2026-12-05 | [I01.6 regression](2026-12-05-I01.6-foundation-regression.md) | I01最终干净构建、全部已注册测试、六卡内存回收、冷/热I/O及GEMM重跑 |
+| 2026-12-05 | [I02.1 W16A16](2026-12-05-I02.1-w16a16.md) | 原生FP16/BF16→FP32、真实shape、合成数据 |
 
 ## 比较规则
 

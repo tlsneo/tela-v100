@@ -168,6 +168,7 @@ target_include_directories(h3_lora SYSTEM PRIVATE third_party)  # nlohmann/json,
 add_library(h3_nn STATIC
   src/nn/norm.cpp
   src/nn/linear.cpp
+  src/nn/linear_a16.cpp
   src/nn/mlp.cpp
 )
 target_link_libraries(h3_nn PUBLIC h3_kernels h3_lora)

@@ -60,6 +60,20 @@ I01 是下列六个已完成子任务的父项，已从一级剩余任务中移�
 | I01.5 | **完成**：Heap、NUMA、设备/Stream ownership | 真实CPU内存政策测试、六卡分配/恢复/拒绝错误归属/回收；[实施记录](features/I01.5-memory-ownership.md) |
 | I01.6 | **完成**：构建/测试/perf-lint 回归 | 新构建40步，9通过/2缺fixture跳过/0失败，4个GPU L0通过；SM86相关28步及4CPU通过；[最终验收](features/I01.6-regression.md) |
 
+## I02 — W16A16 / W8A16 implementation
+
+I02 当前实施中；以下子任务不重复计入20项一级任务。使用统一 A16 FP32 输出接口，保留旧 BF16/现代量化 API，完整模型仍由 I04–I06 接入。
+
+| ID | 内容 | 验收 |
+|---|---|---|
+| I02.1 | **完成**：FP16/BF16 A16计算、FP32恢复 | 实际V100、2个H3 shape、FP64对照、零spill；[记录](features/I02.1-w16a16.md) |
+| I02.2 | W8A16：INT8 解码、每输出行 scale | signed code/scale 完整、plain INT8 与 FP32 reference |
+| I02.3 | H256 ConvRot、动态 activation 缩放与非有限值合同 | 正交变换域等价、极端范围、无重复旋转 |
+| I02.4 | FP32 epilogue、residual/gate/SwiGLU | bias/scale 后正确 gate 与 residual，宽范围 MLP；LoRA 不静默丢弃 |
+| I02.5 | 分块执行、显式 prepared weight 复用 | 同一权重跨 token chunk 解码一次，预算、生命周期及缓存失效可控 |
+| I02.6 | 真实 Ref2VA INT8 权重与生产 shape 验收 | 真实 scale/权重逐层抽样、性能与误差；完整 H3 block 待 I05 |
+
+
 ## 执行顺序
 
 I01 → I02（原 Ref2VA INT8 真实权重）→ I03 / I04 → I05 / I06 → I07 / I08 / I09 → I10 / I11 / I12 → I13。R07、R12V、R11V、R13、R15 等按依赖独立推进。不要等到高级融合/稀疏优化才建立基础正确性。
@@ -85,7 +99,7 @@ I01 → I02（原 Ref2VA INT8 真实权重）→ I03 / I04 → I05 / I06 → I07
 
 ## 当前下一步
 
-I02：W16A16/W8A16、动态缩放、H256 ConvRot 与 FP32 epilogue；先用真实 Ref2VA INT8 权重逐层数值对照，必要的真实 tensor 调查归 R12V。I01.1–I01.6 均已完成，M1达成；剩余20项一级任务。
+I02.2：INT8 signed code 解码、每输出行 scale；I02.1 已验，I02.2–I02.6 仍待完成，20项一级任务不变。
 
 ## 任务完成记录约定
 

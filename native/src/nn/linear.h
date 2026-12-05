@@ -43,6 +43,8 @@ struct Linear {
     forward(c, x, y, hooks);
     return y;
   }
+  void forward(Ctx& c, Tensor<const float> x, Tensor<float> y) const;
+
   void forward(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<__nv_bfloat16> y,
                const LinearHooks& hooks = {}) const;
 

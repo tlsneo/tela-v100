@@ -1,0 +1,115 @@
+#include "kernels/linear/a16.h"
+
+#include "core/check.h"
+#include "kernels/linear/blas.h"
+
+#include <math_constants.h>
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <stdexcept>
+
+namespace h3::linear::a16 {
+namespace {
+
+constexpr int k_threads = 256;
+constexpr std::size_t k_workspace_bytes = std::size_t(32) << 20;
+
+template<class T> __device__ float widen(T x) { return float(x); }
+template<> __device__ float widen(__half x) { return __half2float(x); }
+template<> __device__ float widen(__nv_bfloat16 x) { return __bfloat162float(x); }
+
+template<class T>
+__global__ void prepare_rows(const T* src, __half* dst, int* exponents, int rows, int cols) {
+  __shared__ float maxima[k_threads];
+  for (int row = int(blockIdx.x); row < rows; row += int(gridDim.x)) {
+    const std::size_t at = std::size_t(row) * cols;
+    float maximum = 0.f;
+    for (int col = threadIdx.x; col < cols; col += blockDim.x) {
+      const float v = widen(src[at + col]);
+      maximum = fmaxf(maximum, isfinite(v) ? fabsf(v) : CUDART_INF_F);
+    }
+    maxima[threadIdx.x] = maximum;
+    __syncthreads();
+    for (int step = k_threads / 2; step > 0; step /= 2) {
+      if (threadIdx.x < step) maxima[threadIdx.x] = fmaxf(maxima[threadIdx.x], maxima[threadIdx.x + step]);
+      __syncthreads();
+    }
+    const bool finite = isfinite(maxima[0]);
+    int exp = 0;
+    if (finite) (void)frexpf(maxima[0], &exp);
+    exp = max(exp - 11, 0);
+    if (threadIdx.x == 0) exponents[row] = exp;
+    for (int col = threadIdx.x; col < cols; col += blockDim.x) {
+      const float v = finite ? ldexpf(widen(src[at + col]), -exp) : CUDART_NAN_F;
+      dst[at + col] = __float2half_rn(v);
+    }
+    __syncthreads();
+  }
+}
+
+void prepare(const void* src, cudaDataType type, __half* dst, int* exponents, int rows, int cols,
+             cudaStream_t stream) {
+  const int blocks = std::min(rows, 65535);
+  switch (type) {
+    case CUDA_R_32F: prepare_rows<<<blocks, k_threads, 0, stream>>>(static_cast<const float*>(src), dst, exponents, rows, cols); break;
+    case CUDA_R_16F: prepare_rows<<<blocks, k_threads, 0, stream>>>(static_cast<const __half*>(src), dst, exponents, rows, cols); break;
+    case CUDA_R_16BF: prepare_rows<<<blocks, k_threads, 0, stream>>>(static_cast<const __nv_bfloat16*>(src), dst, exponents, rows, cols); break;
+    default: throw std::invalid_argument("a16: unsupported floating input type");
+  }
+  CUDA_CHECK(cudaGetLastError());
+}
+
+__global__ void restore(float* y, const int* x_exp, const int* w_exp, const __nv_bfloat16* bias,
+                        int rows, int cols) {
+  const std::size_t count = std::size_t(rows) * cols;
+  for (std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < count; i += std::size_t(gridDim.x) * blockDim.x) {
+    const int row = int(i / cols), col = int(i % cols);
+    float v = ldexpf(y[i], x_exp[row] + w_exp[col]);
+    if (bias) v += __bfloat162float(bias[col]);
+    y[i] = v;
+  }
+}
+
+bool float_type(cudaDataType type) { return type == CUDA_R_16F || type == CUDA_R_16BF || type == CUDA_R_32F; }
+
+void validate(const Args& a) {
+  if (a.rows < 0 || a.w.rows <= 0 || a.w.cols <= 0 || !float_type(a.x_type) ||
+      (a.w_type != CUDA_R_16F && a.w_type != CUDA_R_16BF))
+    throw std::invalid_argument("a16: invalid shape or type");
+  if (a.w.scale || a.w.w_scale || a.w.block_scale || a.w.rank || a.w.lora_up ||
+      a.w.lora_down || a.w.smooth_scale || a.w.group_size || a.w.hadamard)
+    throw std::invalid_argument("a16: unsupported weight encoding");
+  constexpr auto limit = std::numeric_limits<std::size_t>::max() / 16;
+  if (std::size_t(a.rows) * a.w.cols > limit || std::size_t(a.w.rows) * a.w.cols > limit ||
+      std::size_t(a.rows) * a.w.rows > limit)
+    throw std::invalid_argument("a16: shape exceeds addressable size");
+}
+
+}
+
+void multiply(Bump& scratch, const Args& a, cudaStream_t stream) {
+  validate(a);
+  if (a.rows == 0) return;
+  const int m = a.rows, n = a.w.rows, k = a.w.cols;
+  auto* x = scratch.alloc<__half>(std::size_t(m) * k);
+  auto* w = scratch.alloc<__half>(std::size_t(n) * k);
+  auto* x_exp = scratch.alloc<int>(m);
+  auto* w_exp = scratch.alloc<int>(n);
+  auto* workspace = scratch.alloc(k_workspace_bytes);
+  if (!scratch.base) return;
+  if (!a.x || !a.y || !a.w.codes) throw std::invalid_argument("a16: null operand");
+  prepare(a.x, a.x_type, x, x_exp, m, k, stream);
+  prepare(a.w.codes, a.w_type, w, w_exp, n, k, stream);
+  dense_gemm({.w = w, .x = x, .y = a.y, .m = m, .n = n, .k = k,
+              .ab_type = CUDA_R_16F, .cd_type = CUDA_R_32F, .compute = CUBLAS_COMPUTE_32F,
+              .min_align = 16, .workspace = workspace, .workspace_bytes = k_workspace_bytes}, stream);
+  const auto count = std::size_t(m) * n;
+  restore<<<unsigned(std::min((count + k_threads - 1) / k_threads, std::size_t(65535))), k_threads, 0, stream>>>(
+      a.y, x_exp, w_exp, a.w.bias, m, n);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+}
