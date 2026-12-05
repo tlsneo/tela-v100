@@ -5,6 +5,7 @@
 #include "kernels/linear/convrot.cuh"
 #include "kernels/linear/hadamard.cuh"
 #include "kernels/linear/input.cuh"
+#include "kernels/linear/nvfp4_format.h"
 
 #include <math_constants.h>
 
@@ -47,6 +48,19 @@ struct GroupI4Rows {
   }
 };
 
+struct Fp4Rows {
+  const std::uint8_t* codes;
+  const std::uint8_t* scales;
+  int cols, stride;
+  __device__ float operator()(int row, int col) const {
+    const int block = col / nvfp4::k_block_elems;
+    const std::size_t at = std::size_t(block / 4) * stride * 4 + std::size_t(row) * 4 + block % 4;
+    const std::size_t i = std::size_t(row) * cols + col;
+    const std::uint8_t q = (codes[i / 2] >> (4 * (i & 1))) & 15;
+    return nvfp4::decode_e2m1(q) * nvfp4::decode_ue4m3(scales[at]);
+  }
+};
+
 template<class Load, Rotation Rot>
 __global__ void prepare_rows(Load load, __half* dst, int* exponents, int rows, int cols) {
   __shared__ float maxima[k_threads];
@@ -83,6 +97,15 @@ __global__ void prepare_rows(Load load, __half* dst, int* exponents, int rows, i
 #pragma unroll
         for (int j = 0; j < 16; ++j) dst[off + j] = __float2half_rn(v[j]);
       }
+    } else if constexpr (Rot == Rotation::walsh16) {
+      for (int g = threadIdx.x; g < cols / 16; g += k_threads) {
+        float v[16];
+#pragma unroll
+        for (int j = 0; j < 16; ++j) v[j] = load(row, g * 16 + j) * scale;
+        nvfp4::hadamard16(v);
+#pragma unroll
+        for (int j = 0; j < 16; ++j) dst[at + g * 16 + j] = __float2half_rn(v[j]);
+      }
     } else if constexpr (Rot != Rotation::none) {
       constexpr int group_size = int(Rot), lanes = group_size / 8;
       const int lane = int(threadIdx.x) % lanes, group = int(threadIdx.x) / lanes;
@@ -115,6 +138,7 @@ void prepare_float(const T* src, Rotation rot, __half* dst, int* exponents, int 
   switch (rot) {
     case Rotation::none: return prepare<Rotation::none>(load,dst,exponents,rows,cols,stream);
     case Rotation::convrot256: return prepare<Rotation::convrot256>(load,dst,exponents,rows,cols,stream);
+    case Rotation::walsh16: return prepare<Rotation::walsh16>(load,dst,exponents,rows,cols,stream);
     case Rotation::walsh64: return prepare<Rotation::walsh64>(load,dst,exponents,rows,cols,stream);
     case Rotation::walsh128: return prepare<Rotation::walsh128>(load,dst,exponents,rows,cols,stream);
     case Rotation::walsh256: return prepare<Rotation::walsh256>(load,dst,exponents,rows,cols,stream);
@@ -142,19 +166,20 @@ __global__ void decode_integer(const std::uint8_t* codes, __half* out, std::size
 }
 
 __global__ void restore(float* y, const int* x_exp, const int* w_exp, const float* scale, const __nv_bfloat16* bias,
-                        int rows, int cols) {
+                        int rows, int cols, bool global_scale) {
   const std::size_t count = std::size_t(rows) * cols;
   for (std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
        i < count; i += std::size_t(gridDim.x) * blockDim.x) {
     const int row = int(i / cols), col = int(i % cols);
+    const int exponent = x_exp[row] + (w_exp ? w_exp[col] : 0);
     float v;
     if (scale) {
       int exp = 0;
-      const float s = scale[col];
+      const float s = scale[global_scale ? 0 : col];
       const float mantissa = frexpf(s, &exp);
-      v = isfinite(s) && s > 0.f ? ldexpf(y[i] * mantissa, x_exp[row] + exp) : CUDART_NAN_F;
+      v = isfinite(s) && s > 0.f ? ldexpf(y[i] * mantissa, exponent + exp) : CUDART_NAN_F;
     } else {
-      v = ldexpf(y[i], x_exp[row] + w_exp[col]);
+      v = ldexpf(y[i], exponent);
     }
     if (bias) v += __bfloat162float(bias[col]);
     y[i] = v;
@@ -207,9 +232,17 @@ Rotation validate_weight(const Weight& w, Encoding encoding, bool execute) {
   if (w.rows <= 0 || w.cols <= 0 ||
       std::size_t(w.rows) * w.cols > std::numeric_limits<std::size_t>::max() / 16)
     throw std::invalid_argument("a16: invalid weight shape");
-  if (w.block_scale || w.rank || w.lora_up || w.lora_down || w.smooth_scale)
+  if (w.rank || w.lora_up || w.lora_down || w.smooth_scale)
     throw std::invalid_argument("a16: unsupported weight encoding");
   if (execute && !w.codes) throw std::invalid_argument("a16: null weight");
+  if (encoding == Encoding::nvfp4) {
+    if (w.w_scale || w.group_size != 16 || w.cols % 16 ||
+        w.rows > std::numeric_limits<int>::max() - 3 || w.cols > std::numeric_limits<int>::max() - 63 ||
+        (w.hadamard != 0 && w.hadamard != 16) || (execute && (!w.block_scale || !w.scale)))
+      throw std::invalid_argument("a16: invalid native NVFP4 layout");
+    return w.hadamard ? Rotation::walsh16 : Rotation::none;
+  }
+  if (w.block_scale) throw std::invalid_argument("a16: unexpected block scale");
   if (encoding == Encoding::group_i4) {
     if (w.scale || (execute && !w.w_scale) || w.hadamard ||
         (w.group_size != 64 && w.group_size != 128 && w.group_size != 256) || w.cols % w.group_size)
@@ -244,7 +277,8 @@ PreparedWeight prepare_weight(Bump& storage, const Weight& w, Encoding encoding,
   const auto count = std::size_t(w.rows) * w.cols;
   auto* codes = storage.alloc<__half>(count);
   auto* exponents = integer ? nullptr : storage.alloc<int>(w.rows);
-  auto* scale = integer ? storage.alloc<float>(w.rows) : nullptr;
+  const int scale_count = integer ? w.rows : (encoding == Encoding::nvfp4 ? 1 : 0);
+  auto* scale = scale_count ? storage.alloc<float>(scale_count) : nullptr;
   auto* bias = storage.alloc<__nv_bfloat16>(w.rows);
   PreparedWeight out{.codes=codes,.exponents=exponents,.scale=scale,.bias=w.bias ? bias : nullptr,
                      .rows=w.rows,.cols=w.cols,.rotation=rotation,.encoding=encoding,.stream=stream};
@@ -257,14 +291,18 @@ PreparedWeight prepare_weight(Bump& storage, const Weight& w, Encoding encoding,
     else
       decode_integer<false><<<grid_for(count),k_threads,0,stream>>>(src,codes,count);
     CUDA_CHECK(cudaGetLastError());
-    CUDA_CHECK(cudaMemcpyAsync(scale,w.scale,std::size_t(w.rows)*sizeof(float),cudaMemcpyDeviceToDevice,stream));
   } else if (encoding == Encoding::group_i4) {
     prepare<Rotation::none>(GroupI4Rows{static_cast<const std::uint8_t*>(w.codes),w.w_scale,w.rows,w.cols,w.group_size},
                            codes,exponents,w.rows,w.cols,stream);
+  } else if (encoding == Encoding::nvfp4) {
+    prepare<Rotation::none>(Fp4Rows{static_cast<const std::uint8_t*>(w.codes),w.block_scale,w.cols,
+                                    nvfp4::scale_row_stride(w.rows)},codes,exponents,w.rows,w.cols,stream);
   } else {
     prepare_input(w.codes,encoding == Encoding::f16 ? CUDA_R_16F : CUDA_R_16BF,Rotation::none,
                   codes,exponents,w.rows,w.cols,stream);
   }
+  if (scale_count)
+    CUDA_CHECK(cudaMemcpyAsync(scale,w.scale,std::size_t(scale_count)*sizeof(float),cudaMemcpyDeviceToDevice,stream));
   if (w.bias)
     CUDA_CHECK(cudaMemcpyAsync(bias,w.bias,std::size_t(w.rows)*sizeof(*bias),cudaMemcpyDeviceToDevice,stream));
   return out;
@@ -283,7 +321,8 @@ void multiply(Bump& scratch, const PreparedWeight& w, const Run& a, cudaStream_t
   auto* x_exp = scratch.alloc<int>(chunk);
   auto* workspace = scratch.alloc(k_workspace_bytes);
   if (!scratch.base) return;
-  if (!a.x || !a.y || !w.codes || (integer_rows(w.encoding) ? !w.scale : !w.exponents))
+  if (!a.x || !a.y || !w.codes || (integer_rows(w.encoding) ? !w.scale : !w.exponents) ||
+      (w.encoding == Encoding::nvfp4 && !w.scale))
     throw std::invalid_argument("a16: null operand or unprepared weight");
   int device = -1;
   CUDA_CHECK(cudaGetDevice(&device));
@@ -307,7 +346,7 @@ void multiply(Bump& scratch, const PreparedWeight& w, const Run& a, cudaStream_t
                 .min_align=alignment,.workspace=workspace,.workspace_bytes=k_workspace_bytes,
                 .numerical_impl_flags=a.numerical_impl_flags ? &flags : nullptr},stream);
     if (a.numerical_impl_flags) all_flags &= flags;
-    restore<<<grid_for(std::size_t(m)*n), k_threads, 0, stream>>>(y,x_exp,w.exponents,w.scale,w.bias,m,n);
+    restore<<<grid_for(std::size_t(m)*n), k_threads, 0, stream>>>(y,x_exp,w.exponents,w.scale,w.bias,m,n,w.encoding == Encoding::nvfp4);
     CUDA_CHECK(cudaGetLastError());
     row += m;
   }

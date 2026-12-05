@@ -82,7 +82,7 @@ I03 细化为六个独立子任务（不增加一级任务总数）。
 |---|---|---|
 | I03.1 | **完成**：真实格式与布局合同 | 350个真实Qwen W4元数据、FP32 scale；Tela native INT4/NVFP4源合同，[记录](features/I03.1-codec-contract.md) |
 | I03.2 | **完成**：两种 signed INT4 W4A16 | 256字节组合精确解码、三Walsh组、H3/Qwen生产shape HMMA；[记录](features/I03.2-int4-a16.md) |
-| I03.3 | NVFP4 W4A16 | E2M1、UE4M3、全局scale、H16与尾block；实际H3 shape |
+| I03.3 | **完成**：NVFP4 E2M1、块/全局scale、H16 | 2032码值组合、尾部、NaN隔离、生产QKV；[记录](features/I03.3-nvfp4-a16.md) |
 | I03.4 | FP8 W8A16 | E4M3FN/E5M2软件解码、非有限与尺度恢复；实际shape |
 | I03.5 | Smooth Scale、SVDQuant与LoRA | native prepared布局、原输入域D_eff、低秩/外部分支叠加，分块与测量一致 |
 | I03.6 | 真实权重、性能及全量回归 | Qwen真实350个W4投影；实际native INT4/NVFP4/FP8权重若缺失，明确记录阻塞；不可把合成/转换夹具当作独立真实checkpoint |
@@ -112,7 +112,7 @@ I01 → I02（原 Ref2VA INT8 真实权重）→ I03 / I04 → I05 / I06 → I07
 
 ## 当前下一步
 
-I03.3：NVFP4 E2M1/UE4M3、全局scale与可选H16；I03.1–I03.2完成，I03.3–I03.6待完成，19项一级任务。
+I03.4：FP8 E4M3FN/E5M2软件解码；I03.1–I03.3完成，I03.4–I03.6待完成，19项一级任务。
 
 ## 任务完成记录约定
 

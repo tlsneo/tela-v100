@@ -27,7 +27,7 @@ void validate_gate(const Ctx& c, const GateF32& gate, int rows, int cols) {
 }
 
 PreparedLinearF32 Linear::prepare_f32(Ctx& c) const {
-  if ((format != linear::Format::bf16 && format != linear::Format::int8 && format != linear::Format::int4) ||
+  if ((format != linear::Format::bf16 && format != linear::Format::int8 && format != linear::Format::int4 && format != linear::Format::nvfp4) ||
       path != linear::Path::base || c.tap.active() || chunk_rows <= 0)
     throw std::invalid_argument("Linear FP32: unsupported format, path, tap or chunk size");
   for (const auto& f : branch) {
@@ -48,6 +48,7 @@ PreparedLinearF32 Linear::prepare_f32(Ctx& c) const {
   using linear::a16::Encoding;
   Encoding encoding = Encoding::bf16;
   if (format == linear::Format::int8) encoding = Encoding::i8;
+  if (format == linear::Format::nvfp4) encoding = Encoding::nvfp4;
   if (format == linear::Format::int4)
     encoding = weight.hadamard == 256 && weight.group_size == 0 ? Encoding::convrot_i4 : Encoding::group_i4;
   out.main = linear::a16::prepare_weight(c.scratch,weight,encoding,c.stream);

@@ -96,3 +96,8 @@
 
 - 同一A16权重准备/计算框架明确区分regular H256 rowwise和native Walsh group64/128/256；复用现有Walsh helper，不编译现代PTX，FP32 scale/half decode及FP32输出。六组实际V100通过，512个码值/全部256字节组合检查，两个生产shape实际Lt HMMA，I02三项回归通过，ptxas 21入口零spill、perf-lint 0。[实现](features/I03.2-int4-a16.md)、[实测](benchmarks/2026-12-05-I03.2-int4-a16.md)。
 - 仅合成矩阵；初始重复码值测试存在消减导致抽样行相对误差超门限，改用全字节覆盖加异质码值，门限不变。native smooth/SVD和真实权重验收待I03.5/6。I03.3–I03.6剩余。
+
+## 2026-12-05 — I03.3: native NVFP4 A16
+
+- 复用Tela E2M1/UE4M3解码、runtime packed K64/N4尺度及H16；全局FP32 s2保留到输出恢复，decoded half快照不含s2。2032有效码值组合精确，非法scale隔离，K16/K528与N33/129尾部，生产QKV通过，旧INT4回归；ptxas 25入口零spill。[实现](features/I03.3-nvfp4-a16.md)、[实测](benchmarks/2026-12-05-I03.3-nvfp4-a16.md)。
+- 仅本机native布局合成测试，外部swizzled/GGML不兼容；独立NVFP4 checkpoint未找到，SVD/smooth待I03.5，真实权重验收待I03.6；R10V专用HMMA/TurboMind候选不关闭。

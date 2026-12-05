@@ -55,15 +55,31 @@ float mean_ms(cudaStream_t stream, F call) {
   return ms / 8;
 }
 
+double fp4(unsigned q) {
+  constexpr double mag[]={0.,0.5,1.,1.5,2.,3.,4.,6.};
+  return (q & 8) ? -mag[q & 7] : mag[q & 7];
+}
+
+double ue4m3(unsigned q) {
+  q &= 127;
+  if (q == 127) return std::numeric_limits<double>::quiet_NaN();
+  const unsigned exp=q/8, mant=q%8;
+  return exp ? std::ldexp(1.+mant/8.,int(exp)-7) : mant/512.;
+}
+
 int code_at(const std::vector<std::uint8_t>& codes, std::size_t i) {
   const int nibble = (codes[i / 2] >> (4 * (i % 2))) & 15;
   return nibble >= 8 ? nibble - 16 : nibble;
 }
 
-void run_int4(int m, int n, int k, int group, bool rowwise, cudaStream_t stream) {
-  const auto encoding = rowwise ? a16::Encoding::convrot_i4 : a16::Encoding::group_i4;
-  std::vector<float> x(std::size_t(m) * k), scales(rowwise ? n : 0);
-  std::vector<__half> gs(rowwise ? 0 : std::size_t(n) * (k / group));
+void run_packed(int m, int n, int k, int group, a16::Encoding encoding, cudaStream_t stream) {
+  const bool rowwise = encoding == a16::Encoding::convrot_i4, nv = encoding == a16::Encoding::nvfp4;
+  std::vector<float> x(std::size_t(m) * k), scales(rowwise ? n : (nv ? 1 : 0));
+  std::vector<__half> gs(!nv && !rowwise ? std::size_t(n) * (k / group) : 0);
+  const int sf_stride = (n+3)/4*4;
+  std::vector<std::uint8_t> blocks(nv ? std::size_t((k+63)/64)*sf_stride*4 : 0,127);
+  const auto sf_index = [&](int row,int block){return std::size_t(block/4)*sf_stride*4+row*4+block%4;};
+  if (nv) scales[0]=0.0037f;
   std::vector<std::uint8_t> codes(std::size_t(n) * k / 2);
   std::vector<__nv_bfloat16> bias(n);
   constexpr float gains[] = {1.f, 65536.f, 0.00390625f, 128.f, 32.f};
@@ -72,16 +88,23 @@ void run_int4(int m, int n, int k, int group, bool rowwise, cudaStream_t stream)
   for (std::size_t i = 0; i < codes.size(); ++i) codes[i] = i < 256 ? std::uint8_t(i) : std::uint8_t(int(value(i, 87) * 128.f) + 128);
   for (int j = 0; j < n; ++j) {
     if (rowwise) scales[j] = float(j % 7 + 1) / 13.f;
-    else for (int g = 0; g < k / group; ++g)
+    else if (nv) {
+      for (int g=0;g<k/16;++g) blocks[sf_index(j,g)]=std::uint8_t((j*7+g*13)%127);
+    } else for (int g = 0; g < k / group; ++g)
       gs[std::size_t(g) * n + j] = __float2half_rn(float((g * 5 + j) % 19 + 1) / 128.f);
     bias[j] = __float2bfloat16_rn(value(j, 31));
   }
+  const auto raw = [&](int j,int q) {
+    const auto i=std::size_t(j)*k+q;
+    if (nv) return fp4((codes[i/2]>>(4*(i%2)))&15)*ue4m3(blocks[sf_index(j,q/16)]);
+    return code_at(codes,i)*(rowwise?1.:double(float(gs[std::size_t(q/group)*n+j])));
+  };
   auto carve = [&](Bump& b) {
     auto* dx = upload(b, x);
     auto* dy = b.alloc<float>(std::size_t(m) * n);
-    auto* dw = upload(b, codes); auto* ds = upload(b, scales); auto* dg = upload(b, gs); auto* db = upload(b, bias);
+    auto* dw = upload(b, codes); auto* ds = upload(b, scales); auto* dg = upload(b, gs); auto* db = upload(b, bias); auto* dsf=upload(b,blocks);
     return a16::Args{.x=dx,.y=dy,.rows=m,.w={.codes=dw,.scale=ds,.bias=db,.rows=n,.cols=k,
-                     .w_scale=dg,.group_size=rowwise?0:group,.hadamard=rowwise?256:0}};
+                     .w_scale=dg,.group_size=rowwise?0:(nv?16:group),.block_scale=dsf,.hadamard=rowwise?256:(nv?group:0)}};
   };
   auto bm = Bump::measure(); (void)carve(bm);
   Arena operands; operands.resize(bm.bytes());
@@ -97,8 +120,8 @@ void run_int4(int m, int n, int k, int group, bool rowwise, cudaStream_t stream)
     int exp = 0;
     if (!rowwise) CUDA_CHECK(cudaMemcpy(&exp,w.exponents,sizeof(int),cudaMemcpyDeviceToHost));
     for (int q = 0; q < k; ++q) {
-      const double ref = code_at(codes,q) * (rowwise ? 1. : double(float(gs[std::size_t(q/group)*n])));
-      check::require(std::ldexp(double(float(decoded[q])),exp)==ref,"INT4 exact code/scale decode");
+      const double ref = raw(0,q);
+      check::require(std::ldexp(double(float(decoded[q])),exp)==ref,"packed exact code/scale decode");
     }
   }
   const int chunk = m <= 17 ? 5 : m;
@@ -109,7 +132,7 @@ void run_int4(int m, int n, int k, int group, bool rowwise, cudaStream_t stream)
   auto call = [&] {
     auto scratch = Bump::over(ws.at(0),ws.capacity());
     a16::multiply(scratch,w,run,stream);
-    check::require(scratch.bytes() == wm.bytes(),"INT4 scratch parity");
+    check::require(scratch.bytes() == wm.bytes(),"packed scratch parity");
   };
   call(); gpu::sync_download(stream);
   if (m >= 1024) check::require(flags & CUBLASLT_NUMERICAL_IMPL_FLAGS_HMMA,"INT4 large GEMM HMMA");
@@ -120,19 +143,17 @@ void run_int4(int m, int n, int k, int group, bool rowwise, cudaStream_t stream)
   for (int r = 0; r < nr; ++r) {
     const int i = m <= 17 ? r : (r * (m / nr) + r) % m;
     std::vector<double> refx(x.begin() + std::size_t(i) * k, x.begin() + std::size_t(i + 1) * k);
-    if (rowwise) a16_reference::rotate(refx); else walsh(refx,group);
+    if (rowwise) a16_reference::rotate(refx); else if (group) walsh(refx,group);
     double sr = 0, er = 0;
     for (int c = 0; c < nc; ++c) {
       const int j = m <= 17 ? c : (c * (n / nc) + 13) % n;
       double ref = 0;
-      for (int q = 0; q < k; ++q) {
-        const double scale = rowwise ? scales[j] : float(gs[std::size_t(q / group) * n + j]);
-        ref += refx[q] * code_at(codes,std::size_t(j)*k+q) * scale;
-      }
+      for (int q = 0; q < k; ++q) ref += refx[q]*raw(j,q);
+      if (nv || rowwise) ref *= scales[nv?0:j];
       ref += float(bias[j]);
       float got = 0;
       CUDA_CHECK(cudaMemcpy(&got,a.y+std::size_t(i)*n+j,sizeof(got),cudaMemcpyDeviceToHost));
-      check::require(std::isfinite(got),"INT4 nonfinite output");
+      check::require(std::isfinite(got),"packed nonfinite output");
       const double delta = got-ref;
       er += delta*delta; sr += ref*ref;
       max_abs = std::max(max_abs,std::abs(delta));
@@ -141,12 +162,12 @@ void run_int4(int m, int n, int k, int group, bool rowwise, cudaStream_t stream)
     row_max = std::max(row_max,std::sqrt(er/std::max(sr,1e-30)));
   }
   const double rel = std::sqrt(err/std::max(norm,1e-30));
-  std::printf("INT4 %s G=%d M=%d N=%d K=%d samples=%d rel_l2=%.9g max_row_rel=%.9g max_abs=%.9g ms=%.4f snapshot=%zu scratch=%zu flags=0x%llx\n",
-      rowwise?"convrot":"walsh",group,m,n,k,nr*nc,rel,row_max,max_abs,ms,snapshot.capacity(),ws.capacity(),static_cast<unsigned long long>(flags));
+  std::printf("%s G=%d M=%d N=%d K=%d samples=%d rel_l2=%.9g max_row_rel=%.9g max_abs=%.9g ms=%.4f snapshot=%zu scratch=%zu flags=0x%llx\n",
+      nv?"NVFP4":(rowwise?"INT4-convrot":"INT4-walsh"),group,m,n,k,nr*nc,rel,row_max,max_abs,ms,snapshot.capacity(),ws.capacity(),static_cast<unsigned long long>(flags));
   std::fflush(stdout);
-  check::require(rel < 0.001 && row_max < 0.003,"INT4 reference mismatch");
+  check::require(rel < 0.001 && row_max < 0.003,"packed reference mismatch");
   if (m <= 17) {
-    nn::Linear lin{.w=a.w,.format=linear::Format::int4,.chunk_rows=chunk};
+    nn::Linear lin{.w=a.w,.format=nv?linear::Format::nvfp4:linear::Format::int4,.chunk_rows=chunk};
     auto measure = nn::Ctx::measure();
     lin.forward(measure,nn::Tensor<const float>{nullptr,m,k},nn::Tensor<float>{nullptr,m,n});
     Arena arena; arena.resize(measure.total_bytes());
@@ -156,12 +177,41 @@ void run_int4(int m, int n, int k, int group, bool rowwise, cudaStream_t stream)
     lin.forward(ctx,{static_cast<const float*>(a.x),m,k},{a.y,m,n});
     gpu::sync_download(stream);
     CUDA_CHECK(cudaMemcpy(got.data(),a.y,got.size()*sizeof(float),cudaMemcpyDeviceToHost));
-    check::require(got==ref && ctx.total_bytes()==measure.total_bytes(),"INT4 frontend parity");
+    check::require(got==ref && ctx.total_bytes()==measure.total_bytes(),"packed frontend parity");
     auto bad = a.w;
     bad.cols -= 1;
     check::require(!check::error_of([&]{auto tmp=Bump::measure();(void)a16::prepare_weight(tmp,bad,encoding,stream);}).empty(),
-                  "invalid INT4 shape rejected");
+                  "invalid packed shape rejected");
   }
+}
+
+void test_fp4_codes(cudaStream_t stream) {
+  constexpr int n=129,k=16,m=16,stride=132;
+  std::vector<std::uint8_t> codes(n*k/2),scales(stride*4,127);
+  std::vector<float> x(m*k,0.f),global{0x1p20f};
+  for (int i=0;i<m;++i)x[i*k+i]=1.f;
+  for (int j=0;j<n;++j) {
+    for (int q=0;q<k;q+=2)codes[j*k/2+q/2]=std::uint8_t(q|((q+1)<<4));
+    scales[j*4]=std::uint8_t(j==128?126:j);
+  }
+  Arena operands; operands.resize(1u<<20);
+  auto b=Bump::over(operands.at(0),operands.capacity());
+  auto* dx=upload(b,x);auto* dy=b.alloc<float>(m*n);
+  auto* dw=upload(b,codes);auto* ds=upload(b,scales);auto* dg=upload(b,global);
+  linear::Weight w{.codes=dw,.scale=dg,.rows=n,.cols=k,.group_size=16,.block_scale=ds};
+  auto measure=Bump::measure();auto shape=a16::prepare_weight(measure,w,a16::Encoding::nvfp4,stream);
+  a16::Run run{.x=dx,.y=dy,.rows=m,.chunk_rows=7};
+  a16::multiply(measure,shape,run,stream);
+  Arena scratch;scratch.resize(measure.bytes());auto ws=Bump::over(scratch.at(0),scratch.capacity());
+  auto prepared=a16::prepare_weight(ws,w,a16::Encoding::nvfp4,stream);
+  a16::multiply(ws,prepared,run,stream);gpu::sync_download(stream);
+  std::vector<float> y(m*n);CUDA_CHECK(cudaMemcpy(y.data(),dy,y.size()*sizeof(float),cudaMemcpyDeviceToHost));
+  for(int i=0;i<m;++i)for(int j=0;j<n;++j) {
+    const double ref=fp4(i)*ue4m3(scales[j*4])*global[0];
+    if(j==127)check::require(std::isnan(y[i*n+j]),"NVFP4 invalid scale propagates");
+    else check::require(y[i*n+j]==ref,"NVFP4 all-code identity");
+  }
+  std::printf("NVFP4 all E2M1 x UE4M3 pairs=%d PASS; invalid scale column isolated; K16 padded tail\n",127*16);
 }
 
 }
@@ -169,9 +219,13 @@ void run_int4(int m, int n, int k, int group, bool rowwise, cudaStream_t stream)
 int main() {
   return check::run("nn_a16_lowbit", [] {
     auto stream = gpu::Stream::create();
-    run_int4(13,33,512,256,true,stream);
-    for (int g : {64,128,256}) run_int4(13,33,512,g,false,stream);
-    run_int4(1024,21504,5376,128,false,stream);
-    run_int4(1024,8192,5120,256,true,stream);
+    run_packed(13,33,512,256,a16::Encoding::convrot_i4,stream);
+    for (int g : {64,128,256}) run_packed(13,33,512,g,a16::Encoding::group_i4,stream);
+    run_packed(1024,21504,5376,128,a16::Encoding::group_i4,stream);
+    run_packed(1024,8192,5120,256,a16::Encoding::convrot_i4,stream);
+    test_fp4_codes(stream);
+    run_packed(13,33,528,0,a16::Encoding::nvfp4,stream);
+    run_packed(13,33,528,16,a16::Encoding::nvfp4,stream);
+    run_packed(1024,21504,5376,16,a16::Encoding::nvfp4,stream);
   });
 }
