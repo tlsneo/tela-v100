@@ -3,6 +3,7 @@
 #include "core/check.h"
 #include "kernels/linear/blas.h"
 #include "kernels/linear/convrot.cuh"
+#include "kernels/linear/input.cuh"
 
 #include <math_constants.h>
 
@@ -104,6 +105,35 @@ __global__ void restore(float* y, const int* x_exp, const int* w_exp, const floa
   }
 }
 
+__global__ void add_kernel(Accum a) {
+  const std::size_t size = std::size_t(a.rows) * a.cols;
+  for (std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < size; i += std::size_t(gridDim.x) * blockDim.x) {
+    float factor = a.factor;
+    if (a.table) {
+      int mod = 0;
+      const int row = a.begin + int(i / a.cols);
+      for (int r = 0; r < a.count; ++r)
+        if (row >= a.ranges[r].begin && row < a.ranges[r].end) { mod = a.ranges[r].mod; break; }
+      factor *= a.table[std::size_t(mod) * a.stride + i % a.cols];
+    }
+    a.dst[i] = fmaf(a.src[i], factor, a.dst[i]);
+  }
+}
+
+__global__ void swiglu_kernel(const float* x, float* y, int rows, int cols) {
+  const std::size_t size = std::size_t(rows) * cols;
+  for (std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < size; i += std::size_t(gridDim.x) * blockDim.x) {
+    const auto at = 2 * (i / cols) * cols + i % cols;
+    y[i] = linear::swiglu(x[at], x[at + cols]);
+  }
+}
+
+unsigned grid_for(std::size_t count) {
+  return unsigned(std::min((count + k_threads - 1) / k_threads, std::size_t(65535)));
+}
+
 bool float_type(cudaDataType type) { return type == CUDA_R_16F || type == CUDA_R_16BF || type == CUDA_R_32F; }
 
 void validate(const Args& a) {
@@ -155,6 +185,28 @@ void multiply(Bump& scratch, const Args& a, cudaStream_t stream) {
   const auto count = std::size_t(m) * n;
   restore<<<unsigned(std::min((count + k_threads - 1) / k_threads, std::size_t(65535))), k_threads, 0, stream>>>(
       a.y, x_exp, w_exp, a.w.scale, a.w.bias, m, n);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void add(const Accum& a, cudaStream_t stream) {
+  if (a.rows < 0 || a.cols <= 0 || a.begin < 0 || a.count < 0 ||
+      (a.count > 0 && (!a.ranges || !a.table || a.stride < a.cols)) ||
+      (a.count == 0 && a.ranges) || a.begin > std::numeric_limits<int>::max() - a.rows)
+    throw std::invalid_argument("a16 add: invalid shape or gate");
+  if (a.rows == 0) return;
+  if (!a.dst || !a.src) throw std::invalid_argument("a16 add: null operand");
+  add_kernel<<<grid_for(std::size_t(a.rows) * a.cols), k_threads, 0, stream>>>(a);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void swiglu(const float* x, float* y, int rows, int cols, cudaStream_t stream) {
+  if (rows < 0 || cols <= 0 || cols > std::numeric_limits<int>::max() / 2)
+    throw std::invalid_argument("a16 swiglu: invalid shape");
+  if (rows == 0) return;
+  if (!x || !y || overlaps(x, std::size_t(rows) * cols * 2 * sizeof(float),
+                           y, std::size_t(rows) * cols * sizeof(float)))
+    throw std::invalid_argument("a16 swiglu: null or overlapping operands");
+  swiglu_kernel<<<grid_for(std::size_t(rows) * cols), k_threads, 0, stream>>>(x, y, rows, cols);
   CUDA_CHECK(cudaGetLastError());
 }
 

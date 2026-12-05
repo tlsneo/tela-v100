@@ -169,6 +169,8 @@ add_library(h3_nn STATIC
   src/nn/norm.cpp
   src/nn/linear.cpp
   src/nn/linear_a16.cpp
+  src/nn/mlp_a16.cpp
+  src/nn/tensor.cpp
   src/nn/mlp.cpp
 )
 target_link_libraries(h3_nn PUBLIC h3_kernels h3_lora)

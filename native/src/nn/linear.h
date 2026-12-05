@@ -26,6 +26,16 @@ struct LinearHooks {
   bool post_needs_input = false;
 };
 
+struct GateF32 {
+  Tensor<float> h{};
+  const float* scale = nullptr;
+  int stride = 0;
+  const norm::Range* ranges = nullptr;
+  int count = 0, begin = 0;
+};
+
+void add_gated(Ctx& c, const GateF32& gate, Tensor<const float> delta);
+
 struct Linear {
   linear::Weight w{};
   linear::Format format = linear::Format::bf16;
@@ -44,6 +54,7 @@ struct Linear {
     return y;
   }
   void forward(Ctx& c, Tensor<const float> x, Tensor<float> y) const;
+  void add_to(Ctx& c, Tensor<const float> x, const GateF32& gate) const;
 
   void forward(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<__nv_bfloat16> y,
                const LinearHooks& hooks = {}) const;

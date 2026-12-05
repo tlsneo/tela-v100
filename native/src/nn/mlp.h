@@ -35,6 +35,9 @@ struct Mlp {
     forward(c, x, y, hooks);
     return y;
   }
+  void forward(Ctx& c, Tensor<const float> x, Tensor<float> y) const;
+  void add_to(Ctx& c, Tensor<const float> x, const GateF32& gate) const;
+
   void forward(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<__nv_bfloat16> y,
                const MlpHooks& hooks = {}) const;
 

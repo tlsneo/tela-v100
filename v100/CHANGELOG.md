@@ -71,3 +71,8 @@
 
 - 复用 Tela H256，FP32先缩放/旋转后一次转half；原 INT8 Weight 的FP32 forward接入。65536基向量单元逐项一致，NaN/Inf与invalid scale隔离、非法宽度及3组H256通过，原7组回归通过。ptxas 8入口零spill，perf-lint 0违规。[实现](features/I02.3-h256.md)、[实测](benchmarks/2026-12-05-I02.3-h256.md)。
 - I02.4–I02.6仍待完成，20项一级任务；真实模型、LoRA、分块和GPU完整推理未验。
+
+## 2026-12-05 — I02.4: FP32 residual, SwiGLU and LoRA
+
+- A16 FP32 Linear/Mlp、分段gate与residual、原输入域两次A16低秩乘法；H256 rank4分支160输出及宽范围MLP 224输出逐项通过，原A16回归通过。ptxas 10入口零spill，perf-lint 0违规。[实现](features/I02.4-epilogue.md)、[实测](benchmarks/2026-12-05-I02.4-epilogue.md)。
+- I02.5–I02.6及20项一级任务待完成；完整模型、真实LoRA文件、其他rank/激活与现代GPU运行尚未验。下一步I02.5。
