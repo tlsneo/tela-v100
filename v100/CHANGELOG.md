@@ -15,3 +15,14 @@
 - 增加 FEATURE_SCOPE.md，将开发目标细化为八大模块的可追踪能力，并关联既有 I/R 任务和验收条件；明确核心、扩展与候选技术的区别。
 - ROADMAP 补充 M1–M7 交付里程碑；更新 README/FEATURES 索引。仍为21项一级剩余任务，未新增生产实现，也未将任何生产能力标记为 VERIFIED。
 - 本次为开发前文档范围核对，不运行 GPU 测试，不改 native/ 或本地 research/。
+
+## 2026-12-05 — I01.1: SM70 development build preset
+
+- 从开发档案基准 3ba7fb28475c7fd0cffa379eb7f02658f9c5fc1c 创建 feature/ac922-sm70 分支；main 未改动。
+- native/CMakePresets.json 新增 sm70 configure/build preset，继承现有 dev 的 Ninja/Release/tests 约定，独立 native/build/sm70，架构仅70；原有 presets 不变。
+- 实际配置（仓库根目录）：
+  ```sh
+  cmake -S native --preset sm70 -DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.4/bin/nvcc -DCMAKE_CXX_COMPILER=/usr/bin/g++ -DCMAKE_CUDA_HOST_COMPILER=/usr/bin/g++
+  ```
+  本机使用既有 CMake3.31.10 和 numactl --membind=0,8；Ninja1.11.1，GCC12.2，nvcc12.4.131；配置/生成 exit0，Release/SM70/H3_TESTS=ON。没有安装依赖、修改旧build目录或运行GPU。
+- 仅完成配置子任务，不声称能完整构建或运行。I01.2–I01.6 与21项一级任务仍待完成；下一步 I01.2。

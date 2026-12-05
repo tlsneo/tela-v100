@@ -8,7 +8,7 @@
 
 | ID | 特性 | 状态 | 目标/限制 |
 |---|---|---|---|
-| I01 | POWER9 / CUDA12.4 SM70 构建与 capability | PLANNED | GCC12 格式化兼容；独立源文件/dispatch；保留现代 GPU |
+| I01 | POWER9 / CUDA12.4 SM70 构建与 capability | IN_PROGRESS | I01.1 sm70 preset 配置已验；格式兼容、源文件隔离/dispatch、Heap 与完整基础目标待完成 |
 | I02 | W16A16 / W8A16 | PLANNED | BF16/INT8 存储、H256、FP16 GEMM、FP32 output/epilogue、动态缩放 |
 | I03 | W4A16 / NVFP4 / FP8 / SVDQuant | PLANNED | 原格式 codec、Smooth Scale、Hadamard、低秩及 LoRA 数学不丢失 |
 | I04 | Volta Dense Attention | PLANNED | D128、FP16 QKV、FP32 stats、Norm/RoPE、有效长度、可选 LSE |

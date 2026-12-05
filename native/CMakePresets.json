@@ -48,6 +48,14 @@
       "cacheVariables": {
         "CMAKE_CUDA_ARCHITECTURES": "121"
       }
+    },
+    {
+      "name": "sm70",
+      "inherits": "dev",
+      "displayName": "Volta V100 (sm_70) port development",
+      "cacheVariables": {
+        "CMAKE_CUDA_ARCHITECTURES": "70"
+      }
     }
   ],
   "buildPresets": [
@@ -70,6 +78,10 @@
     {
       "name": "sm121",
       "configurePreset": "sm121"
+    },
+    {
+      "name": "sm70",
+      "configurePreset": "sm70"
     }
   ],
   "testPresets": [
