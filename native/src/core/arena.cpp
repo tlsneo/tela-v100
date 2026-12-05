@@ -7,6 +7,7 @@
 #include <stdexcept>
 
 #include "core/check.h"
+#include "core/cuda_raii.h"
 #include "core/math.h"
 
 namespace h3 {
@@ -54,10 +55,13 @@ Placement pack_slots(std::span<const Slot> slots, std::size_t align_bytes) {
 }
 
 Arena::~Arena() {
-  if (base_ != nullptr) cudaFree(base_);
+  try { release(); } catch (...) {}
 }
 
 void Arena::resize(std::size_t bytes) {
+  int current = -1;
+  if (bytes != 0) CUDA_CHECK(cudaGetDevice(&current));
+  if (base_ && bytes != 0 && current != device_) throw std::logic_error("Arena: release before changing device");
   if (bytes == capacity_) return;
   release();
   if (bytes == 0) return;
@@ -65,9 +69,13 @@ void Arena::resize(std::size_t bytes) {
   CUDA_CHECK(cudaMalloc(&memory, bytes));
   base_ = static_cast<std::byte*>(memory);
   capacity_ = bytes;
+  device_ = current;
 }
 
 bool Arena::try_resize(std::size_t bytes) {
+  int current = -1;
+  if (bytes != 0) CUDA_CHECK(cudaGetDevice(&current));
+  if (base_ && bytes != 0 && current != device_) throw std::logic_error("Arena: release before changing device");
   if (bytes == capacity_) return true;
   release();
   if (bytes == 0) return true;
@@ -82,13 +90,18 @@ bool Arena::try_resize(std::size_t bytes) {
   }
   base_ = static_cast<std::byte*>(memory);
   capacity_ = bytes;
+  device_ = current;
   return true;
 }
 
 void Arena::release() {
-  if (base_ != nullptr) CUDA_CHECK(cudaFree(base_));
+  if (base_ != nullptr) {
+    gpu::DeviceGuard guard(device_);
+    CUDA_CHECK(cudaFree(base_));
+  }
   base_ = nullptr;
   capacity_ = 0;
+  device_ = -1;
 }
 
 }

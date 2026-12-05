@@ -1,6 +1,8 @@
 #include "core/os.h"
 
 #include <algorithm>
+#include <array>
+#include <charconv>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
@@ -40,6 +42,11 @@
 #  include <sys/wait.h>
 #  include <unistd.h>
 extern char** environ;
+#endif
+
+#if defined(__linux__) && defined(__powerpc64__)
+#include <linux/mempolicy.h>
+#include <sys/syscall.h>
 #endif
 
 namespace h3::os {
@@ -176,6 +183,64 @@ struct LinuxMemInfo {
   std::size_t available = 0;
 };
 
+#if defined(__linux__) && defined(__powerpc64__)
+std::vector<int> cpu_memory_nodes() {
+  constexpr std::size_t k_node_bits = 4096;
+  constexpr std::size_t k_word_bits = sizeof(unsigned long) * 8;
+  std::array<unsigned long, k_node_bits / k_word_bits> allowed{}, policy{};
+  if (::syscall(SYS_get_mempolicy, nullptr, allowed.data(), k_node_bits, nullptr, MPOL_F_MEMS_ALLOWED) != 0)
+    return {};
+  int mode = 0;
+  if (::syscall(SYS_get_mempolicy, &mode, policy.data(), k_node_bits, nullptr, 0) != 0) return {};
+  mode &= ~MPOL_MODE_FLAGS;
+  const bool restricted = mode == MPOL_BIND || mode == MPOL_INTERLEAVE;
+  const auto contains = [&](const auto& mask, unsigned node) {
+    return (mask[node / k_word_bits] & (1UL << (node % k_word_bits))) != 0;
+  };
+
+  std::vector<int> nodes;
+  for (const auto& entry : fs::directory_iterator("/sys/devices/system/node")) {
+    const std::string name = entry.path().filename().string();
+    if (!name.starts_with("node")) continue;
+    unsigned node = 0;
+    const auto [end, ec] = std::from_chars(name.data() + 4, name.data() + name.size(), node);
+    if (ec != std::errc{} || end != name.data() + name.size()) continue;
+    if (node >= k_node_bits) return {};
+    if (!contains(allowed, node) || (restricted && !contains(policy, node))) continue;
+    std::ifstream cpulist(entry.path() / "cpulist");
+    if (!cpulist) return {};
+    std::string cpus;
+    if (cpulist >> cpus) nodes.push_back(static_cast<int>(node));
+  }
+  return nodes;
+}
+
+LinuxMemInfo read_cpu_meminfo() noexcept {
+  try {
+    LinuxMemInfo info;
+    for (int node : cpu_memory_nodes()) {
+      std::ifstream in(fs::path("/sys/devices/system/node") / ("node" + std::to_string(node)) / "meminfo");
+      std::size_t total = 0, available = 0;
+      bool has_total = false, has_free = false;
+      for (std::string line; std::getline(in, line);) {
+        int id = -1;
+        char key[32]{};
+        unsigned long long kib = 0;
+        if (std::sscanf(line.c_str(), "Node %d %31s %llu kB", &id, key, &kib) != 3 || id != node) continue;
+        if (kib > std::numeric_limits<std::size_t>::max() / 1024) return {};
+        if (std::strcmp(key, "MemTotal:") == 0) { total = std::size_t(kib) * 1024; has_total = true; }
+        if (std::strcmp(key, "MemFree:") == 0) { available = std::size_t(kib) * 1024; has_free = true; }
+      }
+      if (!has_total || !has_free || total > std::numeric_limits<std::size_t>::max() - info.total) return {};
+      info.total += total;
+      info.available += std::min(available, total);
+    }
+    return info;
+  } catch (...) {
+    return {};
+  }
+}
+#else
 LinuxMemInfo read_proc_meminfo() noexcept {
   LinuxMemInfo info;
   try {
@@ -190,6 +255,8 @@ LinuxMemInfo read_proc_meminfo() noexcept {
   return info;
 }
 
+#endif
+
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
 std::size_t free_huge_buddy_bytes() noexcept {
   const std::size_t pg = page_size_bytes();
@@ -199,8 +266,16 @@ std::size_t free_huge_buddy_bytes() noexcept {
   std::size_t total = 0;
   try {
     std::ifstream in("/proc/buddyinfo");
+#if defined(__powerpc64__)
+    const auto nodes = cpu_memory_nodes();
+#endif
     for (std::string line; std::getline(in, line);) {
       const std::size_t z = line.find("zone");
+#if defined(__powerpc64__)
+      int node = -1;
+      if (std::sscanf(line.c_str(), "Node %d,", &node) != 1 ||
+          std::find(nodes.begin(), nodes.end(), node) == nodes.end()) continue;
+#endif
       if (z == std::string::npos) continue;
       const char* p = line.c_str() + z + 4;
       while (*p == ' ' || *p == '\t') ++p;
@@ -1152,16 +1227,26 @@ HostMemInfo host_mem_info() noexcept {
     info.available_bytes = raw_avail + capped_reclaim;
   }
 #else
+#if defined(__linux__) && defined(__powerpc64__)
+  const LinuxMemInfo lm = read_cpu_meminfo();
+#else
   const LinuxMemInfo lm = read_proc_meminfo();
+#endif
   info.total_bytes = lm.total;
   info.available_bytes = lm.available;
   info.commit_available_bytes = lm.available;
   info.reclaimable_ws_bytes = 0;
 #endif
   if (const std::size_t over = host_mem_override_bytes(); over > 0) {
+#if defined(__linux__) && defined(__powerpc64__)
+    info.total_bytes = std::min(info.total_bytes, over);
+    info.available_bytes = std::min(info.available_bytes, info.total_bytes);
+    info.commit_available_bytes = std::min(info.commit_available_bytes, info.total_bytes);
+#else
     info.total_bytes = over;
     info.available_bytes = info.available_bytes > 0 ? std::min(info.available_bytes, over) : over;
     info.commit_available_bytes = info.commit_available_bytes > 0 ? std::min(info.commit_available_bytes, over) : over;
+#endif
     info.reclaimable_ws_bytes = std::min(info.reclaimable_ws_bytes, info.available_bytes);
   }
   return info;
@@ -1176,7 +1261,11 @@ std::size_t host_commit_available_bytes() noexcept { return host_mem_info().comm
 std::size_t host_pin_limit_bytes() noexcept {
   if (const auto parsed = parse_env_mb_bytes("H3_HOST_PIN_LIMIT_MB")) return *parsed;
   const std::size_t total = host_mem_total_bytes();
+#if defined(__linux__) && defined(__powerpc64__)
+  if (total == 0) return 0;
+#else
   if (total == 0) return std::numeric_limits<std::size_t>::max();
+#endif
   constexpr std::size_t k_os_reserve_bytes = std::size_t(4) << 30;
 #ifdef _WIN32
   // WDDM pins share the 50% physical RAM non-paged / GPU lock ceiling.

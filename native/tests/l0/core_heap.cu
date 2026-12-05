@@ -3,13 +3,17 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cuda_runtime.h>
+#include <limits>
+#include <memory>
 #include <random>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "check.h"
+#include "core/arena.h"
 #include "core/check.h"
+#include "core/cuda_raii.h"
 #include "core/heap.h"
 #include "core/os.h"
 #include "core/perf.h"
@@ -539,6 +543,117 @@ void test_deferred_reserve_align_and_restore(std::mt19937& random) {
   CUDA_CHECK(cudaStreamDestroy(stream));
 }
 
+struct DeviceResources {
+  h3::Heap heap;
+  h3::Arena arena;
+  h3::gpu::Stream stream = h3::gpu::Stream::create(true, true);
+  h3::gpu::Event event = h3::gpu::Event::create();
+  Buffer first{}, second{};
+};
+
+int active_device() {
+  int device = -1;
+  CUDA_CHECK(cudaGetDevice(&device));
+  return device;
+}
+
+void check_owner(DeviceResources& r, int device) {
+  require(r.stream.device() == device && r.event.device() == device, "stream/event owner");
+  require(r.heap.device() == device && r.arena.device() == device, "heap/arena owner");
+}
+
+void test_device_ownership(int devices) {
+  const std::size_t pinned_before = h3::Pinned::total_pinned_bytes();
+  const int original = active_device();
+  std::vector<std::unique_ptr<DeviceResources>> resources;
+  resources.reserve(devices);
+  std::vector<std::size_t> free_before(devices);
+  for (int d = 0; d < devices; ++d) {
+    h3::gpu::DeviceGuard guard(d);
+    auto r = std::make_unique<DeviceResources>();
+    free_before[d] = free_bytes();
+    r->arena.resize(2 * MiB);
+    r->first = {static_cast<std::uint32_t*>(r->heap.alloc(MiB)), MiB / 4, std::uint32_t(d + 13)};
+    r->heap.align_granularity();
+    r->second = {static_cast<std::uint32_t*>(r->heap.alloc(3 * MiB)), 3 * MiB / 4, std::uint32_t(d + 29)};
+    fill(r->stream, r->first);
+    fill(r->stream, r->second);
+    r->event.record(r->stream);
+    r->event.sync();
+    check_owner(*r, d);
+    const auto used = r->heap.used(), mapped = r->heap.mapped();
+    require(!check::error_of([&] { (void)r->heap.alloc(std::numeric_limits<std::size_t>::max()); }).empty(),
+            "overflow allocation rejected");
+    require(!check::error_of([&] { (void)r->heap.alloc(128, 3); }).empty(), "invalid alignment rejected");
+    require(r->heap.used() == used && r->heap.mapped() == mapped, "invalid allocation changed heap");
+    r->heap.park(r->stream, h3::HostPin::unpinned);
+    require(r->heap.is_parked() && r->heap.mapped() == 0, "per-device park");
+    r->heap.restore(r->stream);
+    require_pattern(r->first, "per-device restore first");
+    require_pattern(r->second, "per-device restore second");
+    resources.push_back(std::move(r));
+  }
+  for (int d = 0; d < devices; ++d) {
+    auto& r = *resources[d];
+    const int other = (d + 1) % devices;
+    if (devices > 1) {
+      {
+        h3::gpu::DeviceGuard guard(other);
+        require(!check::error_of([&] { (void)r.heap.alloc(128); }).empty(), "wrong-device heap allocation rejected");
+        require(!check::error_of([&] { r.arena.resize(r.arena.capacity()); }).empty(), "wrong-device arena reuse rejected");
+        require(!check::error_of([&] { (void)r.arena.try_resize(r.arena.capacity()); }).empty(), "wrong-device try_resize rejected");
+      }
+      {
+        h3::gpu::DeviceGuard guard(d);
+        const auto mapped = r.heap.mapped();
+        require(!check::error_of([&] { r.heap.park(resources[other]->stream); }).empty(), "foreign stream rejected");
+        require(r.heap.mapped() == mapped && !r.heap.is_parked(), "foreign stream changed residency");
+        require_pattern(r.first, "after rejected foreign stream");
+      }
+    }
+  }
+  for (int d = 0; d < devices; ++d) {
+    const int other = (d + 1) % devices;
+    auto& r = *resources[d];
+    h3::gpu::DeviceGuard guard(other);
+    r.heap.reset();
+    r.arena.release();
+    require(active_device() == other && r.heap.used() == 0 && r.heap.mapped() == 0 && r.arena.capacity() == 0,
+            "cross-device reset must restore caller device and release physical memory");
+    auto* p = static_cast<std::uint32_t*>(r.heap.alloc(MiB));
+    r.arena.resize(MiB);
+    require(r.heap.device() == other && r.arena.device() == other, "empty resources rebind");
+    const Buffer b{p, MiB / 4, std::uint32_t(d + 71)};
+    fill(resources[other]->stream, b);
+    CUDA_CHECK(cudaStreamSynchronize(resources[other]->stream));
+    require_pattern(b, "rebound heap");
+    std::printf("device ownership GPU%d -> GPU%d PASS\n", d, other);
+  }
+  for (int d = 0; d < devices; ++d) {
+    h3::gpu::DeviceGuard guard(d);
+    auto stream = std::move(resources[d]->stream);
+    auto event = std::move(resources[d]->event);
+    require(stream.device() == d && event.device() == d && !resources[d]->stream && !resources[d]->event,
+            "move preserves resource ownership");
+    resources[d].reset();
+    require(active_device() == d, "heap and arena destruction preserve caller device");
+    {
+      const int other = (d + 1) % devices;
+      h3::gpu::DeviceGuard other_guard(other);
+      stream.reset();
+      event.reset();
+      require(active_device() == other, "stream and event destruction preserve caller device");
+    }
+  }
+  for (int d = 0; d < devices; ++d) {
+    h3::gpu::DeviceGuard guard(d);
+    const auto after = free_bytes();
+    require(after + 64 * MiB >= free_before[d], "physical GPU memory was not reclaimed");
+    std::printf("GPU%d free before=%zu after=%zu\n", d, free_before[d], after);
+  }
+  require(active_device() == original && h3::Pinned::total_pinned_bytes() == pinned_before, "device or pinned state leaked");
+  std::printf("multi-device heap/arena/stream/event ownership PASS devices=%d\n", devices);
+}
 }
 
 int main() {
@@ -556,5 +671,6 @@ int main() {
     test_failed_pin_retry_latch();
     test_unpinned_evict_park_restore(random);
     test_deferred_reserve_align_and_restore(random);
+    test_device_ownership(devices);
   });
 }

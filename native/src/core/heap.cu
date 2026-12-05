@@ -30,6 +30,8 @@ struct Driver {
   CUresult(CUDAAPI* mem_address_free)(CUdeviceptr, std::size_t) = nullptr;
   CUresult(CUDAAPI* mem_get_granularity)(std::size_t*, const CUmemAllocationProp*, CUmemAllocationGranularity_flags) = nullptr;
   CUresult(CUDAAPI* mem_address_reserve)(CUdeviceptr*, std::size_t, std::size_t, CUdeviceptr, unsigned long long) = nullptr;
+  CUresult(CUDAAPI* stream_get_ctx)(CUstream, CUcontext*) = nullptr;
+  CUresult(CUDAAPI* ctx_get_current)(CUcontext*) = nullptr;
 };
 
 const Driver& driver() {
@@ -51,6 +53,8 @@ const Driver& driver() {
     load(d.mem_address_free, "cuMemAddressFree");
     load(d.mem_get_granularity, "cuMemGetAllocationGranularity");
     load(d.mem_address_reserve, "cuMemAddressReserve");
+    load(d.stream_get_ctx, "cuStreamGetCtx");
+    load(d.ctx_get_current, "cuCtxGetCurrent");
     return d;
   }();
   return api;
@@ -95,6 +99,13 @@ CUmemGenericAllocationHandle map_pages(std::uintptr_t address, std::size_t size,
   return handle;
 }
 
+std::size_t allocation_offset(std::uintptr_t base, std::size_t used, std::size_t reserved,
+                              std::size_t bytes, std::size_t align) {
+  const std::size_t pad = (align - ((base + used) & (align - 1))) & (align - 1);
+  if (used > reserved || pad > reserved - used || bytes > reserved - used - pad) throw std::bad_alloc();
+  return used + pad;
+}
+
 void unmap_pages_nothrow(std::uintptr_t base, std::vector<unsigned long long>& handles,
                          const std::vector<std::size_t>& sizes) noexcept {
   if (handles.empty()) return;
@@ -112,15 +123,45 @@ void unmap_pages_nothrow(std::uintptr_t base, std::vector<unsigned long long>& h
 }
 
 Heap::~Heap() noexcept {
-  unmap_pages_nothrow(base_, handles_, sizes_);
-  host_.reset();
-  if (base_ != 0) driver().mem_address_free(CUdeviceptr(base_), reserved_);
+  try {
+    gpu::DeviceGuard guard(device_);
+    unmap_pages_nothrow(base_, handles_, sizes_);
+    host_.reset();
+    if (base_ != 0) (void)driver().mem_address_free(CUdeviceptr(base_), reserved_);
+  } catch (...) {}
+}
+
+void Heap::require_device() const {
+  if (device_ < 0) return;
+  int current = -1;
+  CUDA_CHECK(cudaGetDevice(&current));
+  if (current != device_) throw std::logic_error("Heap: active device is not the heap owner");
+}
+
+void Heap::require_stream(cudaStream_t stream) const {
+  require_device();
+  if (!stream || stream == cudaStreamLegacy || stream == cudaStreamPerThread) return;
+  CUcontext owner = nullptr, current = nullptr;
+  const Driver& cu = driver();
+  check_driver(cu.ctx_get_current(&current), "current context");
+  check_driver(cu.stream_get_ctx(stream, &owner), "stream context");
+  if (!current || owner != current) throw std::logic_error("Heap: stream belongs to a different CUDA context");
 }
 
 void Heap::ensure_reserved() {
-  if (base_ != 0) return;
+  int current = -1;
+  CUDA_CHECK(cudaGetDevice(&current));
   const Driver& cu = driver();
-  CUDA_CHECK(cudaGetDevice(&device_));
+  if (base_ != 0) {
+    if (current == device_) return;
+    if (used_ != 0 || !handles_.empty()) throw std::logic_error("Heap: reset before changing device");
+    {
+      gpu::DeviceGuard guard(device_);
+      check_driver(cu.mem_address_free(CUdeviceptr(base_), reserved_), "address free");
+    }
+    base_ = reserved_ = granularity_ = 0;
+  }
+  device_ = current;
   const CUmemAllocationProp prop = device_prop(device_);
   check_driver(cu.mem_get_granularity(&granularity_, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM), "granularity");
   std::size_t free = 0, total = 0;
@@ -208,10 +249,11 @@ void* Heap::alloc(std::size_t bytes, std::size_t align) {
     throw std::logic_error("Heap: alloc while parked or partially unmapped");
   ensure_reserved();
 
-  const std::size_t offset = round_up(base_ + used_, align) - base_, end = offset + bytes;
-  if (end > reserved_) throw std::bad_alloc();
+  const std::size_t offset = allocation_offset(base_, used_, reserved_, bytes, align), end = offset + bytes;
   if (end > mapped_) {
     const std::size_t size = round_up(end - mapped_, granularity_);
+    if (handles_.size() == handles_.capacity()) handles_.reserve(std::max(std::size_t(1), handles_.capacity() * 2));
+    if (sizes_.size() == sizes_.capacity()) sizes_.reserve(std::max(std::size_t(1), sizes_.capacity() * 2));
     handles_.push_back(map_pages(base_ + mapped_, size, device_));
     sizes_.push_back(size);
     mapped_ += size;
@@ -231,8 +273,7 @@ void* Heap::alloc_unmapped(std::size_t bytes, std::size_t align) {
   if (starting_tail && handles_.size() < sizes_.size())
     throw std::logic_error("Heap: alloc_unmapped on partially unmapped heap");
   const std::size_t cur_used = starting_tail ? mapped_ : used_;
-  const std::size_t offset = round_up(base_ + cur_used, align) - base_, end = offset + bytes;
-  if (end > reserved_) throw std::bad_alloc();
+  const std::size_t offset = allocation_offset(base_, cur_used, reserved_, bytes, align), end = offset + bytes;
   const std::size_t pin_from = host_defer_pin_ ? k_no_tail : (starting_tail ? mapped_ : tail_start_);
   ensure_host(end, pin_from);
   host_->commit(cur_used, end - cur_used);
@@ -261,6 +302,7 @@ void Heap::align_granularity() {
 }
 
 void Heap::reset() {
+  gpu::DeviceGuard guard(device_);
   if (!handles_.empty()) {
     CUDA_CHECK(cudaDeviceSynchronize());  // perf-lint-ok: cold VMM teardown before cuMemUnmap
     const Driver& cu = driver();
@@ -300,6 +342,7 @@ void Heap::set_resident(std::size_t keep_bytes, cudaStream_t stream, HostPin pin
     is_parked_ = false;
     return;
   }
+  require_stream(stream);
   const std::size_t target = std::min(used_, keep_bytes);
   std::size_t keep_chunks = 0, target_mapped = 0;
   while (keep_chunks < sizes_.size() && target_mapped < target) target_mapped += sizes_[keep_chunks++];
@@ -343,6 +386,7 @@ void Heap::set_resident(std::size_t keep_bytes, cudaStream_t stream, HostPin pin
     const std::size_t old_mapped = mapped_;
     if (!host_ || (!host_valid_ && old_mapped < tail_start_))
       throw std::logic_error("Heap: cannot restore without a valid host snapshot");
+    handles_.reserve(keep_chunks);
     std::size_t at = old_mapped;
     try {
       for (std::size_t i = cur; i < keep_chunks; ++i) {

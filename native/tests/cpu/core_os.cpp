@@ -258,6 +258,8 @@ void test_host_memory() {
   require(avail > 0 && avail <= total, "0 < host_mem_available_bytes <= total");
 
   const os::HostMemInfo raw_info = os::host_mem_info();
+  std::printf("host memory total=%zu available=%zu commit_available=%zu\n",
+              raw_info.total_bytes, raw_info.available_bytes, raw_info.commit_available_bytes);
   require(raw_info.total_bytes == total, "host_mem_info().total_bytes matches total");
   require(raw_info.available_bytes > 0 && raw_info.available_bytes <= raw_info.total_bytes,
           "host_mem_info().available_bytes within total");
@@ -291,6 +293,11 @@ void test_host_memory() {
   os::set_env("H3_HOST_PIN_LIMIT_MB", "99999999999999999999");
   require(os::host_pin_limit_bytes() == std::numeric_limits<std::size_t>::max(), "H3_HOST_PIN_LIMIT_MB overflow clamps");
   os::unset_env("H3_HOST_PIN_LIMIT_MB");
+#if defined(__linux__) && defined(__powerpc64__)
+  const std::string oversized = std::to_string((total >> 20) + 1024);
+  os::set_env("H3_HOST_RAM_MB", oversized.c_str());
+  require(os::host_mem_total_bytes() == total, "POWER host budget override cannot count extra memory");
+#endif
   os::set_env("H3_HOST_RAM_MB", "4096xyz");
   require(os::host_mem_total_bytes() == total, "trailing garbage in H3_HOST_RAM_MB ignored");
   os::trim_working_set(std::size_t(256) << 20);

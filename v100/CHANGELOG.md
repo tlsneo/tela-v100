@@ -44,3 +44,9 @@
 - 在 SM70 foundation 接入原有 blas.cpp/h3_kernels、cuBLASLt，不引入新的 GEMM 算法或假实现；新增 L0 测试覆盖真实 H3 矩阵维度、FP16输入/FP32输出、stride、alpha/beta 和宽数值范围。
 - 干净构建40步、5静态库/11测试目标成功，CPU 5通过/2缺fixture跳过，gpu_read 与 kernels_dense_gemm 通过，SM86 测试对象编译成功，perf-lint 0违规。两轮生产 GEMM 测试的全部抽样误差为0；FP32范围131072正确，实测详见 [报告](benchmarks/2026-12-05-I01.4-dense-gemm.md)。
 - 首次系统CMake过旧的配置错误已通过既有3.31.10工具解决。仍保留既有layout警告；未测完整模型、真实量化权重、NCCL或现代GPU运行。I01.5–I01.6 与21项一级任务仍待完成；下一步 I01.5。
+
+## 2026-12-05 — I01.5: CPU NUMA budget and device ownership
+
+- POWER Linux CPU DRAM预算排除无CPU HBM节点、尊重allowed/bind/interleave；动态保守free，环境覆盖不能抬高预算。Heap/Arena/Stream/Event显式归属，错误device/stream拒绝，owner释放和空Heap重绑；检查分配溢出。
+- core_os 4次通过（default、双CPU节点、各单节点），core_heap扩展六卡2次通过；最终每卡free前后完全一致，pin计数复原；原pin/restore测试保留，perf-lint 0违规。[实施](features/I01.5-memory-ownership.md)、[实测](benchmarks/2026-12-05-I01.5-memory.md)。
+- 先前core_io冷缓存前提失败由I01.6解决。没有全局NUMA策略修改、真实模型或NCCL执行。I01.6与21项一级任务仍待完成。

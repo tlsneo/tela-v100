@@ -98,7 +98,7 @@ bool Pinned::pin(std::size_t offset_bytes, std::size_t bytes, std::size_t headro
   const os::HostMemInfo mem = os::host_mem_info();
   const std::size_t eff_headroom = headroom_bytes > 0 ? headroom_bytes : os::host_pin_headroom_bytes();
   const std::size_t avail = is_reserved_ ? mem.effective_available_bytes() : mem.available_bytes;
-  if (mem.total_bytes > 0 && (span > avail || eff_headroom > avail - span)) {
+  if (mem.total_bytes == 0 || span > avail || eff_headroom > avail - span) {
     if (perf_key) perf::state().note(perf_key, "low_host_ram");
     return false;
   }

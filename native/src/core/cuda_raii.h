@@ -8,10 +8,30 @@
 
 namespace h3::gpu {
 
+class DeviceGuard {
+ public:
+  explicit DeviceGuard(int device) {
+    if (device < 0) return;
+    int current = -1;
+    CUDA_CHECK(cudaGetDevice(&current));
+    if (current != device) {
+      CUDA_CHECK(cudaSetDevice(device));
+      previous_ = current;
+    }
+  }
+  ~DeviceGuard() noexcept { if (previous_ >= 0) (void)cudaSetDevice(previous_); }
+  DeviceGuard(const DeviceGuard&) = delete;
+  DeviceGuard& operator=(const DeviceGuard&) = delete;
+
+ private:
+  int previous_ = -1;
+};
+
 class Stream {
  public:
   Stream() = default;
   explicit Stream(bool non_blocking, bool drain_on_destroy = false) : drain_(drain_on_destroy) {
+    CUDA_CHECK(cudaGetDevice(&device_));
     if (non_blocking)
       CUDA_CHECK(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking));
     else
@@ -20,12 +40,15 @@ class Stream {
   ~Stream() noexcept { reset(); }
   Stream(const Stream&) = delete;
   Stream& operator=(const Stream&) = delete;
-  Stream(Stream&& o) noexcept : stream_(std::exchange(o.stream_, nullptr)), drain_(std::exchange(o.drain_, false)) {}
+  Stream(Stream&& o) noexcept
+      : stream_(std::exchange(o.stream_, nullptr)), drain_(std::exchange(o.drain_, false)),
+        device_(std::exchange(o.device_, -1)) {}
   Stream& operator=(Stream&& o) noexcept {
     if (this != &o) {
       reset();
       stream_ = std::exchange(o.stream_, nullptr);
       drain_ = std::exchange(o.drain_, false);
+      device_ = std::exchange(o.device_, -1);
     }
     return *this;
   }
@@ -36,34 +59,44 @@ class Stream {
 
   void reset() noexcept {
     if (stream_) {
-      if (drain_) drain_teardown(stream_);
-      cudaStreamDestroy(stream_);
+      try {
+        DeviceGuard guard(device_);
+        if (drain_) drain_teardown(stream_);
+        (void)cudaStreamDestroy(stream_);
+      } catch (...) {}
       stream_ = nullptr;
     }
     drain_ = false;
+    device_ = -1;
   }
 
   cudaStream_t get() const noexcept { return stream_; }
+  int device() const noexcept { return device_; }
   explicit operator bool() const noexcept { return stream_ != nullptr; }
   operator cudaStream_t() const noexcept { return stream_; }
 
  private:
   cudaStream_t stream_ = nullptr;
   bool drain_ = false;
+  int device_ = -1;
 };
 
 class Event {
  public:
   Event() = default;
-  explicit Event(unsigned flags) { CUDA_CHECK(cudaEventCreateWithFlags(&event_, flags)); }
+  explicit Event(unsigned flags) {
+    CUDA_CHECK(cudaGetDevice(&device_));
+    CUDA_CHECK(cudaEventCreateWithFlags(&event_, flags));
+  }
   ~Event() noexcept { reset(); }
   Event(const Event&) = delete;
   Event& operator=(const Event&) = delete;
-  Event(Event&& o) noexcept : event_(std::exchange(o.event_, nullptr)) {}
+  Event(Event&& o) noexcept : event_(std::exchange(o.event_, nullptr)), device_(std::exchange(o.device_, -1)) {}
   Event& operator=(Event&& o) noexcept {
     if (this != &o) {
       reset();
       event_ = std::exchange(o.event_, nullptr);
+      device_ = std::exchange(o.device_, -1);
     }
     return *this;
   }
@@ -72,8 +105,12 @@ class Event {
 
   void reset() noexcept {
     if (event_) {
-      cudaEventDestroy(event_);
+      try {
+        DeviceGuard guard(device_);
+        (void)cudaEventDestroy(event_);
+      } catch (...) {}
       event_ = nullptr;
+      device_ = -1;
     }
   }
 
@@ -85,11 +122,13 @@ class Event {
   }
 
   cudaEvent_t get() const noexcept { return event_; }
+  int device() const noexcept { return device_; }
   explicit operator bool() const noexcept { return event_ != nullptr; }
   operator cudaEvent_t() const noexcept { return event_; }
 
  private:
   cudaEvent_t event_ = nullptr;
+  int device_ = -1;
 };
 
 class StreamSyncGuard {

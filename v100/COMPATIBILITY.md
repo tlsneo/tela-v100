@@ -38,6 +38,8 @@ I01.3 更新：明确 SM70 独立 foundation（core/layout/gpu 及相关测试�
 
 I01.4 更新：SM70 foundation 纳入原生 h3_kernels（现仅共享 blas.cpp），真实 linear::dense_gemm 使用 cuBLASLt FP16→FP32 在V100通过。全新构建40步，八组H3矩阵维度合成输入抽样误差均0；真实权重解码和模型执行仍待后续任务。见 [实施记录](features/I01.4-dense-gemm.md) 与 [性能报告](benchmarks/2026-12-05-I01.4-dense-gemm.md)。
 
+I01.5 更新：Linux POWER host_mem_info 只计入允许且符合当前绑定策略的CPU-bearing节点，使用保守MemFree及cap；huge-page buddy 同样过滤。实际默认/双CPU节点为63.51GiB，单节点分别约31.74/31.77GiB。Heap/Arena/Stream/Event 六卡owner、reset/rebind/restore及销毁测试通过，实际各卡free回归原值。仍建议按本机启动numactl --membind=0,8；非全局强制绑定或cgroup预算。见 [实施记录](features/I01.5-memory-ownership.md) 和 [内存实测](benchmarks/2026-12-05-I01.5-memory.md)。
+
 ## 权重兼容性初步基线
 
 所有8个文件的 header/offset/size 检查无错误。以下仅为特定结构合同调查，并非完整 loader 运行或模型质量验收。

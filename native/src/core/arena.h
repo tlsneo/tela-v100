@@ -34,10 +34,12 @@ class Arena {
   void release();
   std::byte* at(std::size_t offset) const { return base_ + offset; }
   std::size_t capacity() const { return capacity_; }
+  int device() const noexcept { return device_; }
 
  private:
   std::byte* base_ = nullptr;
   std::size_t capacity_ = 0;
+  int device_ = -1;
 };
 
 }
