@@ -1,4 +1,5 @@
 #include "models/common/quantize.h"
+#include "core/format.h"
 
 #include "core/log.h"
 #include "core/os.h"
@@ -11,7 +12,6 @@
 #include <array>
 #include <charconv>
 #include <filesystem>
-#include <format>
 #include <fstream>
 #include <optional>
 #include <span>
@@ -110,7 +110,7 @@ namespace detail {
 
 void unlink_corrupt_cache(std::string_view tag, const std::filesystem::path& cache_path,
                           std::string_view reason) noexcept {
-  log(tag, std::format("warning: removing corrupt/stale cache {} ({}); recalibrating",
+  log(tag, h3::format("warning: removing corrupt/stale cache {} ({}); recalibrating",
                        cache_path.filename().string(), reason));
   std::error_code ec;
   std::filesystem::remove(cache_path, ec);
@@ -183,22 +183,22 @@ std::filesystem::path resolve_act_scales(const std::filesystem::path& explicit_p
     if (!spec.fallback_filename.empty()) {
       const auto fb = probe_act_scales_file(spec.fallback_filename, checkpoint, {});
       if (!fb) {
-        throw std::runtime_error(std::format(
+        throw std::runtime_error(h3::format(
             "nvfp4 auto-calibration for {} requires {} or {} (pass --act-scales <path>)", label,
             spec.primary_filename, spec.fallback_filename));
       }
       if (const auto found = probe_act_scales_file(spec.primary_filename, {}, fb->parent_path()); found) return *found;
       if (used_fallback) *used_fallback = true;
-      log("nvfp4", std::format("warning: {} checkpoint has no {}; falling back to {} (pass --act-scales <path>)",
+      log("nvfp4", h3::format("warning: {} checkpoint has no {}; falling back to {} (pass --act-scales <path>)",
                                label, spec.primary_filename, fb->filename().string()));
       return *fb;
     }
-    throw std::runtime_error(std::format("nvfp4 auto-calibration for {} requires {} (pass --act-scales <path>)", label,
+    throw std::runtime_error(h3::format("nvfp4 auto-calibration for {} requires {} (pass --act-scales <path>)", label,
                                          spec.primary_filename));
   }
   if (!spec.fallback_filename.empty()) {
     if (const auto fb = probe_act_scales_file(spec.fallback_filename, checkpoint, {}); fb) return *fb;
-    throw std::runtime_error(std::format("nvfp4 auto-calibration for {} requires {} (pass --act-scales <path>)", label,
+    throw std::runtime_error(h3::format("nvfp4 auto-calibration for {} requires {} (pass --act-scales <path>)", label,
                                          spec.fallback_filename));
   }
   throw std::runtime_error("nvfp4 auto-calibration requires --act-scales <path>");
@@ -219,7 +219,7 @@ std::string build_cache_key(const std::filesystem::path& checkpoint, const lora:
 }
 
 std::string nvfp4_cache_tag(int hadamard, int svd_rank, int schema_version, std::string_view calibration) {
-  return std::format("{}v{}|blk={}|svd_rank={}|cal={}|", linear::nvfp4::calib_cache_tag(hadamard), schema_version,
+  return h3::format("{}v{}|blk={}|svd_rank={}|cal={}|", linear::nvfp4::calib_cache_tag(hadamard), schema_version,
                      linear::nvfp4::k_block_elems, svd_rank, calibration);
 }
 
@@ -250,7 +250,7 @@ std::optional<Safetensors> try_open_nvfp4_cache(const std::filesystem::path& cac
       throw std::runtime_error("metadata hadamard mismatch");
     if (cached->names().size() != expected_tensors)
       throw std::runtime_error(
-          std::format("tensor count mismatch (got {}, expected {})", cached->names().size(), expected_tensors));
+          h3::format("tensor count mismatch (got {}, expected {})", cached->names().size(), expected_tensors));
     if (expected_tensors >= 4 && !has_quant_blocks(*cached, Format::nvfp4, probe_layer, candidate_roots))
       throw std::runtime_error("missing NVFP4 probe tensors");
     return cached;
@@ -273,7 +273,7 @@ std::size_t sweep_stale_temps(const std::filesystem::path& cache_dir, std::strin
     if (!pid_opt || os::is_process_alive(*pid_opt)) continue;
     if (std::filesystem::remove(entry.path(), file_ec) && !file_ec) ++removed;
   }
-  if (removed > 0) log(log_tag, std::format("swept {} stale orphan .tmp file(s) from {}", removed, cache_dir.string()));
+  if (removed > 0) log(log_tag, h3::format("swept {} stale orphan .tmp file(s) from {}", removed, cache_dir.string()));
   return removed;
 }
 

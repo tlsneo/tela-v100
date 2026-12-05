@@ -1,4 +1,5 @@
 #include "plan/cache.h"
+#include "core/format.h"
 
 #include "core/check.h"
 #include "core/config.h"
@@ -9,7 +10,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <format>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -159,7 +159,7 @@ void ReuseCache::prepare(int blocks, int reusable_rows, int heads, void* ring_de
   bool capped = false;
   if (need > cap) {
     const int fit = (cap > b_bytes && slot_bytes_ > 0) ? std::min(blocks, int((cap - b_bytes) / slot_bytes_)) : 0;
-    log("reuse_cache", std::format("capped blocks={}/{} need_gib={:.2f} cap_gib={:.2f}", fit, blocks,
+    log("reuse_cache", h3::format("capped blocks={}/{} need_gib={:.2f} cap_gib={:.2f}", fit, blocks,
                                    double(need) / (1024.0 * 1024.0 * 1024.0), double(cap) / (1024.0 * 1024.0 * 1024.0)));
     if (fit == 0) {
       gpu::sync_setup(copy_);
@@ -271,7 +271,7 @@ void ReblockCache::prepare(int blocks, int sparse, int heads, bool use_stage) {
   const std::size_t need = std::size_t(blocks) * slot_stride_;
   const std::size_t cap = host_pin_budget_bytes(pinned_ ? pinned_->size() : 0);
   if (need > cap) {
-    log("reblock_cache", std::format("disabled need_gib={:.2f} cap_gib={:.2f}",
+    log("reblock_cache", h3::format("disabled need_gib={:.2f} cap_gib={:.2f}",
                                      double(need) / (1024.0 * 1024.0 * 1024.0), double(cap) / (1024.0 * 1024.0 * 1024.0)));
     pinned_.reset();
     dev_stage_.release();

@@ -1,4 +1,5 @@
 #include "preview.h"
+#include "core/format.h"
 
 #include "core/check.h"
 #include "core/os.h"
@@ -24,7 +25,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
-#include <format>
 #include <memory>
 
 namespace h3::cli {
@@ -321,8 +321,8 @@ std::string render_kitty_image(const std::uint8_t* rgb, int w, int h, int cols, 
   for (std::size_t off = 0; off < b64.size(); off += kChunk) {
     const std::size_t n = std::min(kChunk, b64.size() - off);
     const int more = (off + n < b64.size()) ? 1 : 0;
-    out += (off == 0) ? std::format("\x1b_Ga=T,f=24,s={},v={},c={},r={},C=1,q=2,m={};", w, h, cols, rows, more)
-                      : std::format("\x1b_Gm={};", more);
+    out += (off == 0) ? h3::format("\x1b_Ga=T,f=24,s={},v={},c={},r={},C=1,q=2,m={};", w, h, cols, rows, more)
+                      : h3::format("\x1b_Gm={};", more);
     out.append(b64.data() + off, n);
     out += "\x1b\\";
   }
@@ -333,7 +333,7 @@ void encode_halfblock_row(const std::uint8_t* rgb, int w, int y0, int y1, std::s
   const std::uint8_t *top = rgb + std::size_t(y0) * w * 3, *bot = rgb + std::size_t(y1) * w * 3;
   for (int x = 0; x < w; ++x) {
     const int i = x * 3;
-    out += std::format("\x1b[38;2;{};{};{}m\x1b[48;2;{};{};{}m\xe2\x96\x80",
+    out += h3::format("\x1b[38;2;{};{};{}m\x1b[48;2;{};{};{}m\xe2\x96\x80",
                        top[i], top[i + 1], top[i + 2], bot[i], bot[i + 1], bot[i + 2]);
   }
   out += pal::reset;
@@ -445,82 +445,82 @@ std::string format_calibrate_line(int block, int blocks, double elapsed_s, std::
   const int total = std::max(1, blocks), done = std::clamp(block, 0, total);
   const float frac = float(done) / float(total);
   const std::string eta = (done > 0 && done < total && elapsed_s > 0.05)
-                              ? std::format(" / ~{:.0f} s", std::max(elapsed_s, elapsed_s / double(frac)))
+                              ? h3::format(" / ~{:.0f} s", std::max(elapsed_s, elapsed_s / double(frac)))
                               : std::string{};
   const std::string_view suffix =
       !label.empty() ? label : (!is_load && done >= total ? std::string_view("cached") : std::string_view{});
   if (!is_colour) {
-    return std::format(".:=# {}  {}/{} blocks | {:.1f} s{}{}{}", verb, done, total, elapsed_s, eta,
+    return h3::format(".:=# {}  {}/{} blocks | {:.1f} s{}{}{}", verb, done, total, elapsed_s, eta,
                        suffix.empty() ? "" : " | ", suffix);
   }
-  std::string out = std::format("{} {}{}{}  {}   {}{}/{}{} {}blocks{} {}\xc2\xb7{} {}{:.1f} s{}{}{}{}",
+  std::string out = h3::format("{} {}{}{}  {}   {}{}/{}{} {}blocks{} {}\xc2\xb7{} {}{:.1f} s{}{}{}{}",
                                 pal::sfumato_mark, pal::bone100, verb, pal::reset, sfumato_bar(frac, width),
                                 pal::bone100, done, total, pal::reset, pal::smoke500, pal::reset, pal::smoke600,
                                 pal::reset, pal::bone100, elapsed_s, pal::reset, pal::smoke500, eta, pal::reset);
-  if (!suffix.empty()) out += std::format(" {}\xc2\xb7{} {}{}{}", pal::smoke600, pal::reset, pal::smoke300, suffix, pal::reset);
+  if (!suffix.empty()) out += h3::format(" {}\xc2\xb7{} {}{}{}", pal::smoke600, pal::reset, pal::smoke300, suffix, pal::reset);
   return out;
 }
 
 std::array<std::string, 5> format_hud_lines(const HudSnapshot& s) {
-  const std::string sep = std::format(" {}\xc2\xb7{} ", pal::smoke600, pal::reset);
+  const std::string sep = h3::format(" {}\xc2\xb7{} ", pal::smoke600, pal::reset);
   const double mp = (s.width > 0 && s.height > 0) ? (double(s.width) * double(s.height) / (1024.0 * 1024.0)) : 0.0;
-  std::string line1 = std::format("{} {}tela{}  {}{:.2f} MP{}{}{}f{}{}{} (sm_{}){}{}{}{}",
+  std::string line1 = h3::format("{} {}tela{}  {}{:.2f} MP{}{}{}f{}{}{} (sm_{}){}{}{}{}",
                                   pal::sfumato_mark, pal::bone_bold, pal::reset, pal::smoke300, mp, sep, pal::smoke300,
                                   s.frames, sep, pal::smoke300, s.gpu_name, s.cc, sep, pal::smoke300, s.quant, pal::reset);
 
-  std::string stage_lbl, bar, timing = std::format("{}{:5.1f} s{}", pal::bone100, s.elapsed_s, pal::reset);
+  std::string stage_lbl, bar, timing = h3::format("{}{:5.1f} s{}", pal::bone100, s.elapsed_s, pal::reset);
   if (s.phase == HudPhase::calibrate) {
     const int total = std::max(1, s.blocks), done = std::clamp(s.block, 0, total);
     const float frac = float(done) / float(total);
     stage_lbl = "calibrate";
     bar = sfumato_bar(frac, 24);
     const std::string eta = (done > 0 && done < total && s.stage_elapsed_s > 0.05)
-                                ? std::format(" / ~{:.0f} s", std::max(s.stage_elapsed_s, s.stage_elapsed_s / double(frac)))
+                                ? h3::format(" / ~{:.0f} s", std::max(s.stage_elapsed_s, s.stage_elapsed_s / double(frac)))
                                 : std::string{};
-    timing = std::format("{}{}/{}{} {}{:.1f} s{}{}", pal::bone100, done, total, pal::reset, pal::smoke500,
+    timing = h3::format("{}{}/{}{} {}{:.1f} s{}{}", pal::bone100, done, total, pal::reset, pal::smoke500,
                          s.stage_elapsed_s, eta, pal::reset);
   } else if (s.phase == HudPhase::encode) {
     stage_lbl = "encode", bar = sfumato_bar_from_levels(sfumato_encode_levels(24, s.stage_elapsed_s));
   } else if (s.phase == HudPhase::sample) {
     const int nst = std::max(1, s.steps);
-    stage_lbl = std::format("step {}/{}", std::clamp(s.step + 1, 1, nst), nst);
+    stage_lbl = h3::format("step {}/{}", std::clamp(s.step + 1, 1, nst), nst);
     const float raw_frac = weighted_step_fraction(s.step, s.steps, s.block, s.blocks, s.is_spark);
     bar = sfumato_bar(std::clamp(raw_frac, 0.0f, s.has_decode ? 0.92f : 1.0f), 24);
     if (raw_frac >= 0.05f && s.stage_elapsed_s > 0.1) {
       const double dit_est = s.stage_elapsed_s / double(raw_frac);
       const double enc_s = s.encode_ms >= 0.0 ? s.encode_ms / 1000.0 : 0.0;
       const double eta_s = std::max(s.elapsed_s, enc_s + dit_est + (s.has_decode ? std::max(1.0, dit_est * 0.06) : 0.0));
-      timing += std::format(" {}/ ~{:.0f} s{}", pal::smoke500, eta_s, pal::reset);
+      timing += h3::format(" {}/ ~{:.0f} s{}", pal::smoke500, eta_s, pal::reset);
     }
   } else if (s.phase == HudPhase::decode) {
     stage_lbl = "decode", bar = sfumato_bar(0.90f + 0.07f * (1.0f - std::exp(-float(s.stage_elapsed_s) / 1.5f)), 24);
   } else {
     const int nst = std::max(1, s.steps);
-    stage_lbl = std::format("done {}/{}", nst, nst), bar = sfumato_bar(1.0f, 24);
+    stage_lbl = h3::format("done {}/{}", nst, nst), bar = sfumato_bar(1.0f, 24);
   }
-  std::string line2 = std::format("{}{:<10}{} {}   {}", pal::bone100, stage_lbl, pal::reset, bar, timing);
+  std::string line2 = h3::format("{}{:<10}{} {}   {}", pal::bone100, stage_lbl, pal::reset, bar, timing);
 
   constexpr double gib = 1024.0 * 1024.0 * 1024.0;
   const double cap_gb = double(s.vram_budget_bytes > 0 ? s.vram_budget_bytes : s.vram_total_bytes) / gib;
   const std::string ring = s.resident_blocks >= s.total_blocks
                                ? "ring idle"
                                : (s.last_step_ms > 0.0 && s.stream_bytes > 0
-                                      ? std::format("ring {:.1f} GB/s", (double(s.stream_bytes) / 1e9) / (s.last_step_ms / 1000.0))
+                                      ? h3::format("ring {:.1f} GB/s", (double(s.stream_bytes) / 1e9) / (s.last_step_ms / 1000.0))
                                       : "ring active");
-  std::string line3 = std::format("{}{:<10}{} {}{:.1f} / {:.1f} GB{}{}{}/{} res{}{}{}{}",
+  std::string line3 = h3::format("{}{:<10}{} {}{:.1f} / {:.1f} GB{}{}{}/{} res{}{}{}{}",
                                   pal::smoke500, "vram", pal::reset, pal::bone100, double(s.vram_used_bytes) / gib, cap_gb,
                                   sep, pal::smoke300, s.resident_blocks, s.total_blocks, sep, pal::smoke500, ring, pal::reset);
 
   const bool active_dense = !s.is_spark || (s.phase == HudPhase::sample && s.step < 2);
   const double tops = effective_tops(s.packed_rows, s.last_step_ms, !s.is_spark || (s.last_step_idx >= 0 && s.last_step_idx < 2), s.spark_topk);
-  std::string line4 = std::format("{}{:<10}{} {}{}{}{}{}{}{}{}{}", pal::smoke500, "compute", pal::reset, pal::bone100,
-                                  active_dense ? "dense" : std::format("spark {:.0f}%", s.spark_topk * 100.0f), sep,
-                                  pal::smoke300, s.last_step_ms > 0.0 ? std::format("{:.1f} s/step", s.last_step_ms / 1000.0) : "-- s/step",
-                                  sep, pal::bone100, tops > 0.0 ? std::format("{:.0f} TOPS", tops) : "-- TOPS", pal::reset);
+  std::string line4 = h3::format("{}{:<10}{} {}{}{}{}{}{}{}{}{}", pal::smoke500, "compute", pal::reset, pal::bone100,
+                                  active_dense ? "dense" : h3::format("spark {:.0f}%", s.spark_topk * 100.0f), sep,
+                                  pal::smoke300, s.last_step_ms > 0.0 ? h3::format("{:.1f} s/step", s.last_step_ms / 1000.0) : "-- s/step",
+                                  sep, pal::bone100, tops > 0.0 ? h3::format("{:.0f} TOPS", tops) : "-- TOPS", pal::reset);
 
-  auto fmt_stage = [](double ms) -> std::string { return ms >= 0.0 ? std::format("{:.1f} s", ms / 1000.0) : "--"; };
+  auto fmt_stage = [](double ms) -> std::string { return ms >= 0.0 ? h3::format("{:.1f} s", ms / 1000.0) : "--"; };
   const double live_dit_ms = (s.phase == HudPhase::sample) ? s.stage_elapsed_s * 1000.0 : s.dit_ms;
-  std::string line5 = std::format("{}{} {}{}  {}(enc {} \xc2\xb7 dit {} \xc2\xb7 dec {}){}",
+  std::string line5 = h3::format("{}{} {}{}  {}(enc {} \xc2\xb7 dit {} \xc2\xb7 dec {}){}",
                                   pal::bone100, (s.phase == HudPhase::done) ? "\xe2\x9c\x93" : "\xe2\x86\x92",
                                   s.output_name, pal::reset, pal::smoke500,
                                   fmt_stage(s.encode_ms), fmt_stage(live_dit_ms), fmt_stage(s.decode_ms), pal::reset);
@@ -534,7 +534,7 @@ std::string format_hud(const HudSnapshot& s, const std::uint8_t* preview_rgb,
   const int max_right = term_cols > 0 ? std::max(0, term_cols - preview_cols - 2) : 0;
   std::string out;
   out.reserve(std::size_t(preview_rows) * (std::size_t(preview_cols) * 42 + 128));
-  out += is_redraw ? std::format("\x1b[{}A\r", preview_rows) : std::string("\x1b[?25l");
+  out += is_redraw ? h3::format("\x1b[{}A\r", preview_rows) : std::string("\x1b[?25l");
   for (int r = 0; r < preview_rows; ++r) {
     encode_halfblock_row(preview_rgb, preview_cols, r * 2, r * 2 + 1, out);
     const int rel = r - top_pad;
@@ -586,7 +586,7 @@ PreviewHud::PreviewHud(std::string output_name) {
       H3_CLOSE(devnull);
     }
   }
-  std::string boot = std::format("{} {}loading{}    {}starting\xe2\x80\xa6{}", pal::sfumato_mark, pal::bone100, pal::reset,
+  std::string boot = h3::format("{} {}loading{}    {}starting\xe2\x80\xa6{}", pal::sfumato_mark, pal::bone100, pal::reset,
                                  pal::smoke500, pal::reset);
   if (term_cols_ > 0) boot = clip_ansi(boot, term_cols_);
   write_tty("\r" + boot + "\x1b[K");
@@ -838,7 +838,7 @@ void PreviewHud::on_done(const h3_progress_event& ev) {
     if (kitty_enabled_ && kitty_apc_.empty() && ev.decoded_rgb && ev.decoded_w > 0 && ev.decoded_h > 0)
       kitty_apc_ = build_kitty_preview_apc(ev.decoded_rgb, ev.decoded_w, ev.decoded_h, grid_);
     write_tty(format_hud(snap_, preview_rgb_.data(), grid_.rows, grid_.cols, term_cols_, has_drawn_));
-    if (kitty_enabled_ && !kitty_apc_.empty()) write_tty(std::format("\x1b[{}A\r{}\x1b[{}B\r", grid_.rows, kitty_apc_, grid_.rows));
+    if (kitty_enabled_ && !kitty_apc_.empty()) write_tty(h3::format("\x1b[{}A\r{}\x1b[{}B\r", grid_.rows, kitty_apc_, grid_.rows));
     has_drawn_ = true;
   }
   is_finished_ = true;

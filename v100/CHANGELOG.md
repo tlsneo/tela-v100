@@ -26,3 +26,9 @@
   ```
   本机使用既有 CMake3.31.10 和 numactl --membind=0,8；Ninja1.11.1，GCC12.2，nvcc12.4.131；配置/生成 exit0，Release/SM70/H3_TESTS=ON。没有安装依赖、修改旧build目录或运行GPU。
 - 仅完成配置子任务，不声称能完整构建或运行。I01.2–I01.6 与21项一级任务仍待完成；下一步 I01.2。
+
+## 2026-12-05 — I01.2: host format compatibility
+
+- 实现 h3::format 及 CMake CXX/CUDA 编译能力检测；固定 vendored fmt12.1.0（含许可与上游commit），不依赖外部PyTorch或安装系统包。迁移17个文件/调用方，保持格式字符串和缓存key；增加Core格式测试。
+- 实测选定32个构建步骤成功；三个原 <format> 阻塞 CUDA 单元均编译通过，h3_core 和 h3_fmt 链接为静态库；修复GCC12字符串拼接警告，重新编译通过。Core CPU 4 passed / 1 skipped（缺上游固定checkpoint）；perf-lint 0违规。详见 [I01.2 实施记录](features/I01.2-format.md)。
+- 未执行GPU推理、现代工具链 std::format 实际分支或完整引擎链接。没有性能变更声明。I01.1/I01.2 完成；剩余 I01.3–I01.6 与21项一级任务，下一步 I01.3。

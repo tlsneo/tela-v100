@@ -1,4 +1,5 @@
 #include "models/common/hessian.h"
+#include "core/format.h"
 
 #include "core/bump.h"
 #include "core/check.h"
@@ -13,7 +14,6 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
-#include <format>
 #include <fstream>
 #include <stdexcept>
 #include <utility>
@@ -153,7 +153,7 @@ std::vector<std::string> default_group_names(int group_count) {
   if (group_count == 2) return {"video", "audio"};
   std::vector<std::string> names;
   names.reserve(std::size_t(std::max(group_count, 0)));
-  for (int g = 0; g < group_count; ++g) names.push_back(std::format("group_{}", g));
+  for (int g = 0; g < group_count; ++g) names.push_back(h3::format("group_{}", g));
   return names;
 }
 
@@ -320,7 +320,7 @@ void Capture::init() {
 }
 
 std::filesystem::path Capture::block_bin_path(int group_idx, int block) const {
-  return cfg_.out_dir / cfg_.group_names.at(std::size_t(group_idx)) / std::format("block_{:02d}.bin", block);
+  return cfg_.out_dir / cfg_.group_names.at(std::size_t(group_idx)) / h3::format("block_{:02d}.bin", block);
 }
 
 void Capture::ensure_block_file(int group_idx, int block) {
@@ -573,7 +573,7 @@ void Capture::finalize_group(int group_idx) {
     acc.diag_rms_rel_err = max_rel_err;
     manifest["layers"].push_back({
         {"name", spec.name},
-        {"file", std::format("block_{:02d}.bin", spec.block)},
+        {"file", h3::format("block_{:02d}.bin", spec.block)},
         {"offset", st.block_offset_bytes},
         {"dim", dim},
         {"tokens", acc.tokens},

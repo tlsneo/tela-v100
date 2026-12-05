@@ -1,4 +1,5 @@
 #include "models/common/quantize.h"
+#include "core/format.h"
 #include "models/h3/dit_weights_internal.h"
 
 #include "core/log.h"
@@ -14,7 +15,6 @@
 #include <array>
 #include <chrono>
 #include <filesystem>
-#include <format>
 #include <memory>
 #include <optional>
 #include <span>
@@ -133,7 +133,7 @@ void report_progress(const CalibrateProgress& cb, std::string_view tag, std::str
   const double elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
   if (cb) cb(done, total, elapsed_ms, key);
   else if (log_periodic && done % 10 == 0)
-    log(tag, std::format("{} [{}/{}] ({:.1f} s)", verb, done, total, elapsed_ms / 1000.0));
+    log(tag, h3::format("{} [{}/{}] ({:.1f} s)", verb, done, total, elapsed_ms / 1000.0));
 }
 
 void log_load_summary(const QuantConfig& cfg, std::string_view label, const std::filesystem::path& path,
@@ -142,24 +142,24 @@ void log_load_summary(const QuantConfig& cfg, std::string_view label, const std:
   if (cfg.is_nvfp4()) {
     const bool smoothed = !views.empty() && !views[0].smooth.empty();
     const int rank = views.empty() ? 0 : views[0].rank;
-    log(cfg.tag, std::format("{} ({:.2f} GB · {:.2f} s · r={} · hadamard={} · smooth={} · resident={}/{} · {})", label,
+    log(cfg.tag, h3::format("{} ({:.2f} GB · {:.2f} s · r={} · hadamard={} · smooth={} · resident={}/{} · {})", label,
                              gb, secs, rank, cfg.hadamard_label(),
                              smoothed ? "on" : "off", resident, block_count, path.filename().string()));
   } else if (cache_key.empty()) {
-    log(cfg.tag, std::format("{} ({:.1f} GB · loaded in {:.2f} s · {})", label, gb, secs, path.filename().string()));
+    log(cfg.tag, h3::format("{} ({:.1f} GB · loaded in {:.2f} s · {})", label, gb, secs, path.filename().string()));
   } else {
-    log(cfg.tag, std::format("{} (key={} · {:.1f} GB · loaded in {:.2f} s · {})", label, cache_key, gb, secs,
+    log(cfg.tag, h3::format("{} (key={} · {:.1f} GB · loaded in {:.2f} s · {})", label, cache_key, gb, secs,
                              path.filename().string()));
   }
 }
 
 void log_cache_miss(const QuantConfig& cfg, std::string_view cache_key, int resident) {
   if (cfg.is_nvfp4()) {
-    log(cfg.tag, std::format("cache miss (key={}) · calibrating {} blocks ({} · r={} · hadamard={} · resident={}/{})...",
+    log(cfg.tag, h3::format("cache miss (key={}) · calibrating {} blocks ({} · r={} · hadamard={} · resident={}/{})...",
                              cache_key, block_count, cfg.cal_name, cfg.max_rank,
                              cfg.hadamard_label(), resident, block_count));
   } else {
-    log(cfg.tag, std::format("cache miss (key={}) · calibrating {} blocks ({} r={} + Walsh-Had H_{} + group-{} INT4 · resident={}/{})...",
+    log(cfg.tag, h3::format("cache miss (key={}) · calibrating {} blocks ({} r={} + Walsh-Had H_{} + group-{} INT4 · resident={}/{})...",
                              cache_key, block_count, cfg.use_hess ? "Full-Hessian GPTQ" : "HSVDQuant DiagGPTQ",
                              cfg.max_rank, cfg.group_size, cfg.group_size, resident, block_count));
   }
@@ -172,11 +172,11 @@ void log_export_summary(const QuantConfig& cfg, const std::filesystem::path& out
     const std::size_t folded_loras = static_cast<std::size_t>(std::count_if(
         stack.files.begin(), stack.files.end(), [](const lora::File& lf) { return lf.apply == lora::Apply::fold; }));
     log(cfg.tag,
-        std::format("exported self-contained ({:.2f} GB · {} · r={} · hadamard={} · act_scales={} · folded_loras={} · {:.2f} s · {})",
+        h3::format("exported self-contained ({:.2f} GB · {} · r={} · hadamard={} · act_scales={} · folded_loras={} · {:.2f} s · {})",
                     gb, cfg.cal_name, cfg.max_rank, cfg.hadamard_label(),
                     act_scales_path.filename().string(), folded_loras, secs, out_path.string()));
   } else {
-    log(cfg.tag, std::format("exported self-contained ({:.2f} GB · g={} · r={} · {:.2f} s · {})", gb, cfg.group_size,
+    log(cfg.tag, h3::format("exported self-contained ({:.2f} GB · g={} · r={} · {:.2f} s · {})", gb, cfg.group_size,
                              cfg.max_rank, secs, out_path.string()));
   }
 }
@@ -400,16 +400,16 @@ std::vector<std::pair<std::string, std::string>> build_metadata(const QuantConfi
   std::vector<std::pair<std::string, std::string>> meta = {
       {"calibrator", cfg.use_hess ? "native_full_hessian_gptq"
                                   : (diag_gptq ? "native_hsvd_diag_gptq" : "native_hsvd_rtn")},
-      {"clip_w", cfg.use_hess ? "gptq_10pt" : (o.clip_w <= 0.f ? "auto_10pt" : std::format("{:.3g}", o.clip_w))},
-      {"damping", std::format("{:.3g}", o.damping)},
+      {"clip_w", cfg.use_hess ? "gptq_10pt" : (o.clip_w <= 0.f ? "auto_10pt" : h3::format("{:.3g}", o.clip_w))},
+      {"damping", h3::format("{:.3g}", o.damping)},
       {"diag_gptq", diag_gptq ? "true" : "false"},
       {"format", self_contained ? "tela_w4a4_v1" : "h3_svdquant_w4a4_v1"},
-      {"gamma", std::format("{:.3g}", o.gamma)},
+      {"gamma", h3::format("{:.3g}", o.gamma)},
       {"group_size", std::to_string(cfg.group_size)},
       {"hadamard", "walsh"},
       {"iters", std::to_string(o.iters)},
       {"rank", std::to_string(cfg.max_rank)},
-      {"smooth_alpha", std::format("{:.3g}", o.alpha)},
+      {"smooth_alpha", h3::format("{:.3g}", o.alpha)},
       {"smooth_stat", "rms"},
       {"symmetric_7", "False"},
   };
@@ -986,7 +986,7 @@ int load_quantized_blocks(quant::Format format, Model& model, Load& l, Heap& scr
   gpu::sync_setup(l.stream);
   const double secs = std::chrono::duration<double>(Clock::now() - t_cal).count();
   const double gb = double(std::filesystem::file_size(cache.path)) / 1e9;
-  log(cfg.tag, std::format("calibrated & cached (key={} · {:.2f} GB · {:.2f} s · {})", cache.key, gb, secs,
+  log(cfg.tag, h3::format("calibrated & cached (key={} · {:.2f} GB · {:.2f} s · {})", cache.key, gb, secs,
                            cache.path.string()));
   return resident;
 }

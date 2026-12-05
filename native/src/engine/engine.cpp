@@ -1,4 +1,5 @@
 #include "engine/engine_internal.h"
+#include "core/format.h"
 
 #include "core/check.h"
 #include "core/log.h"
@@ -20,7 +21,6 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
-#include <format>
 #include <limits>
 #include <memory>
 #include <numeric>
@@ -390,7 +390,7 @@ void load_ref_lora(h3_engine& e) {
   if (is_ref_lora_active(e.options.codec_opsd)) {
     check_file(e.options.codec_opsd.lora, "Ref LoRA");
     next_ref = lora::RefBranch::open(e.options.codec_opsd.lora, e.options.codec_opsd.lora_strength);
-    log("codec_opsd", std::format("ref_lora={} pinned_mib={:.1f}", e.options.codec_opsd.lora.filename().string(),
+    log("codec_opsd", h3::format("ref_lora={} pinned_mib={:.1f}", e.options.codec_opsd.lora.filename().string(),
                                   double(next_ref->host_bytes()) / (1024.0 * 1024.0)));
   }
   e.model.ref_lora = std::move(next_ref);
@@ -413,9 +413,9 @@ void load_weights(h3_engine& e) {
       .vram_budget = e.options.vram_budget, .nvfp4_hadamard = e.options.is_nvfp4_hadamard, .on_calibrate = {},
   };
   if (dwd_has_dit) {
-    log("dwd_adapter", std::format("folding DiT adapter overlay + LoRA from {}", e.options.dwd_adapter.filename().string()));
+    log("dwd_adapter", h3::format("folding DiT adapter overlay + LoRA from {}", e.options.dwd_adapter.filename().string()));
   } else if (!overlay.empty()) {
-    log("adapter_overlay", std::format("folding DiT adapter overlay + LoRA from {}{}", overlay.filename().string(),
+    log("adapter_overlay", h3::format("folding DiT adapter overlay + LoRA from {}{}", overlay.filename().string(),
                                        e.options.dwd_adapter.empty() ? " (Video VAE mode)" : ""));
   }
   if (e.progress_fn) {
@@ -426,7 +426,7 @@ void load_weights(h3_engine& e) {
   model::load(e.model, e.options.checkpoint, stack, e.stream, w4a4_opts);
   apply_pdd_defaults(e.options, e.model.weights.pdd_steps, e.model.weights.pdd_sigmas, e.model.weights.has_audio);
   if (e.model.weights.pdd_steps > 1) {
-    log("pdd", std::format("active config: steps={} sampler={} cfg={:.1f} mp={:.2f} audio={} image_vae={}",
+    log("pdd", h3::format("active config: steps={} sampler={} cfg={:.1f} mp={:.2f} audio={} image_vae={}",
                            e.options.pack.knots.size() > 1 ? int(e.options.pack.knots.size()) - 1 : 0,
                            e.options.sampler_name, e.options.cfg_scale, e.options.pack.megapixels,
                            e.options.pack.audio_mode == AudioMode::none ? "none" : "on",
@@ -511,7 +511,7 @@ model::Request pack_with_pcrg(const Encoded& encoded, const h3_inputs& eff, cons
     for (std::size_t i = 0; i < rmask.size(); ++i) if (rmask[i] && !pruned.guide.keep[i]) pruned.guide.keep[i] = pruned.guide.cache[i] = 1;
   }
   model::Request req = pack(pruned, eff, options.pack);
-  log("pcrg", std::format("grid={}x{} rho={:.2f} sigma={:.2f} keep={} ({:.1f}%) cache={} ({:.1f}%) prune={} ({:.1f}%) rows={} reusable_begin={}",
+  log("pcrg", h3::format("grid={}x{} rho={:.2f} sigma={:.2f} keep={} ({:.1f}%) cache={} ({:.1f}%) prune={} ({:.1f}%) rows={} reusable_begin={}",
                           ph, pw, rho, sigma, asgn.keep_count, 100.0 * asgn.keep_count / cells,
                           asgn.cache_count, 100.0 * asgn.cache_count / cells,
                           asgn.prune_count, 100.0 * asgn.prune_count / cells, req.layout.rows, req.layout.reusable_begin));
@@ -535,7 +535,7 @@ model::Request pack_with_codec_gaze(const Encoded& encoded, const GazeSet& gazes
   model::Request req = pack(pruned, eff, options.pack);
   int sh_kept = 0, sh_tot = 0;
   for (const Gaze& gz : gazes.sheets) sh_kept += gz.kept_count(), sh_tot += gz.total_count();
-  log("codec_opsd", std::format("gaze_ms={:.1f} sheet={}/{} guide={}/{} text={} total_rows={} ref=[{},{})",
+  log("codec_opsd", h3::format("gaze_ms={:.1f} sheet={}/{} guide={}/{} text={} total_rows={} ref=[{},{})",
                                 gaze_ms, sh_kept, sh_tot, gazes.guide.kept_count(), gazes.guide.total_count(),
                                 int(pruned.prompt.tags.size()), req.layout.rows, req.layout.ref_video_begin, req.layout.ref_video_end));
   return req;
@@ -664,7 +664,7 @@ std::vector<Prompt> encode_window_prompts(h3_engine& e, RenderState& s, Codecs& 
   }
   const double sp_ms = since_ms(sp_t0);
   s.prompt_ms += sp_ms, out.encode_ms += sp_ms;
-  log("context_window_prompts", std::format("windows={} ms={:.1f}", win_prompts.size(), sp_ms));
+  log("context_window_prompts", h3::format("windows={} ms={:.1f}", win_prompts.size(), sp_ms));
   return win_prompts;
 }
 
@@ -685,7 +685,7 @@ void pack_dit_request(h3_engine& e, RenderState& s, Codecs& codecs, const Condit
   const bool use_pin = (e.options.window_blend == WindowBlend::pin) ||
                        (e.options.window_blend == WindowBlend::auto_ && !cond.has_guide);
   log("context_window",
-      std::format("mode={} total_t={} ({}f) W={} ({}f) S={} O={} windows={} rope={} blend={}",
+      h3::format("mode={} total_t={} ({}f) W={} ({}f) S={} O={} windows={} rope={} blend={}",
                   s.wplan.auto_windowed ? "auto" : "explicit", s.geometry.video_t, s.geometry.frames,
                   s.wplan.window_t, window_pixel_frames(s.wplan.window_t), s.wplan.stride_t, s.wplan.overlap_t,
                   s.wplan.windows.size(), e.options.is_window_rope_global ? "global" : "local",
@@ -830,7 +830,7 @@ void run_dit(h3_engine& e, RenderState& s, const h3_inputs& in, h3_outputs& out)
     };
     hessian_cap = std::make_unique<model::hessian::Capture>(hcfg);
     e.model.hessian_capture = hessian_cap.get();
-    log("hessian", std::format("capturing 200 DiT layers -> {} (vram={:.0f} MiB)",
+    log("hessian", h3::format("capturing 200 DiT layers -> {} (vram={:.0f} MiB)",
                                e.options.capture_hessians.string(), double(hessian_cap->vram_bytes()) / (1024.0 * 1024.0)));
   }
   ScopeGuard detach_hessian{[&] { e.model.hessian_capture = nullptr; }};
@@ -862,7 +862,7 @@ void run_dit(h3_engine& e, RenderState& s, const h3_inputs& in, h3_outputs& out)
   if (hessian_cap) {
     gpu::sync_download(e.stream);
     hessian_cap->finalize();
-    log("hessian", std::format("finalized Hessians in {}", e.options.capture_hessians.string()));
+    log("hessian", h3::format("finalized Hessians in {}", e.options.capture_hessians.string()));
   }
   s.dit_peak_bytes = e.model.heap.mapped() + e.model.branch_heap.mapped() + e.model.arena.capacity();
 }
@@ -1046,7 +1046,7 @@ void render(h3_engine& e, const h3_inputs& in, h3_outputs& out) {
   const double dit_ms = e.result.refiner_ms + std::accumulate(e.result.step_ms.begin(), e.result.step_ms.end(), 0.0);
   const double total_ms = since_ms(start);
   if (!in.request && !s.relay.fn) {
-    log("stages", std::format("prompt_ms={:.1f} sheet_ms={:.1f} keyframe_ms={:.1f} guide_ms={:.1f} sound_ms={:.1f} pack_ms={:.1f} "
+    log("stages", h3::format("prompt_ms={:.1f} sheet_ms={:.1f} keyframe_ms={:.1f} guide_ms={:.1f} sound_ms={:.1f} pack_ms={:.1f} "
                               "restore_ms={:.1f} sample_ms={:.1f} decode_ms={:.1f}",
                               s.prompt_ms, s.sheet_ms, s.keyframe_ms, s.guide_ms, s.sound_ms, out.pack_ms, out.restore_ms, out.sample_ms, out.decode_ms));
   }

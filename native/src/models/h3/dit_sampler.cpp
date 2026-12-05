@@ -1,4 +1,5 @@
 #include "models/h3/dit_sampler_internal.h"
+#include "core/format.h"
 
 #include "core/bump.h"
 #include "core/check.h"
@@ -14,7 +15,6 @@
 #include "plan/cache.h"
 
 #include <algorithm>
-#include <format>
 #include <functional>
 #include <limits>
 #include <numeric>
@@ -409,13 +409,13 @@ struct StepCacheRunner {
     if (!active) return;
     if (skip) {
       log("step_cache",
-          use_tea ? std::format("step={}/{} mode=tea action=skip rel_l1={:.4f} thresh={:.4f} ms={:.2f}",
+          use_tea ? h3::format("step={}/{} mode=tea action=skip rel_l1={:.4f} thresh={:.4f} ms={:.2f}",
                                 step, steps, last_rel_l1, attention.tea_threshold, ms)
-                  : std::format("step={}/{} mode=taylor action=forecast alpha={:.3f} ms={:.2f}",
+                  : h3::format("step={}/{} mode=taylor action=forecast alpha={:.3f} ms={:.2f}",
                                 step, steps, attention.taylor_alpha, ms));
     } else if (have_metric && step + 1 < steps) {
       log("step_cache",
-          std::format("step={}/{} mode={} action=compute v_l1={:.4f} a_l1={:.4f} thresh={:.4f} ms={:.1f}",
+          h3::format("step={}/{} mode={} action=compute v_l1={:.4f} a_l1={:.4f} thresh={:.4f} ms={:.1f}",
                       step, steps, use_tea ? "tea" : "taylor", last_rel_l1, last_audio_rel_l1,
                       attention.tea_threshold, ms));
     }
@@ -627,7 +627,7 @@ void allocate_dit_heap(Model& model, const Request& request, const plan::Setting
     const std::size_t keep_bytes = resident > 0 ? w.block_offset[resident] : w.non_block_bytes;
     if (keep_bytes + arena_bytes + safety_bytes > budget_bytes) {
       log("dit_stream",
-          std::format("warning: tight VRAM even at resident=0 (keep_mib={:.1f} arena_mib={:.1f} safety_mib={:.1f} budget_mib={:.1f})",
+          h3::format("warning: tight VRAM even at resident=0 (keep_mib={:.1f} arena_mib={:.1f} safety_mib={:.1f} budget_mib={:.1f})",
                       double(keep_bytes) / (1024.0 * 1024.0), double(arena_bytes) / (1024.0 * 1024.0),
                       double(safety_bytes) / (1024.0 * 1024.0), double(budget_bytes) / (1024.0 * 1024.0)));
     }
@@ -640,7 +640,7 @@ void allocate_dit_heap(Model& model, const Request& request, const plan::Setting
     for (int blk = resident; blk < block_count; ++blk)
       model.stream_pieces.copies.push_back({Copy{.host = model.heap.host_at(w.block_offset[blk]), .offset = 0, .bytes = w.block_bytes[blk]}});
     log("dit_stream",
-        std::format("resident={}/{} streamed={} ring_mib={:.1f} arena_mib={:.1f} heap_mib={:.1f}",
+        h3::format("resident={}/{} streamed={} ring_mib={:.1f} arena_mib={:.1f} heap_mib={:.1f}",
                     resident, block_count, block_count - resident, double(ring_bytes) / (1024.0 * 1024.0),
                     double(model.arena.capacity()) / (1024.0 * 1024.0), double(model.heap.mapped()) / (1024.0 * 1024.0)));
   }

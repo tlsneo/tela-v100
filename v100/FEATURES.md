@@ -8,7 +8,7 @@
 
 | ID | 特性 | 状态 | 目标/限制 |
 |---|---|---|---|
-| I01 | POWER9 / CUDA12.4 SM70 构建与 capability | IN_PROGRESS | I01.1 sm70 preset 配置已验；格式兼容、源文件隔离/dispatch、Heap 与完整基础目标待完成 |
+| I01 | POWER9 / CUDA12.4 SM70 构建与 capability | IN_PROGRESS | I01.1 sm70 preset、I01.2 格式兼容已验；[实现记录](features/I01.2-format.md)；I01.3–I01.6 待完成 |
 | I02 | W16A16 / W8A16 | PLANNED | BF16/INT8 存储、H256、FP16 GEMM、FP32 output/epilogue、动态缩放 |
 | I03 | W4A16 / NVFP4 / FP8 / SVDQuant | PLANNED | 原格式 codec、Smooth Scale、Hadamard、低秩及 LoRA 数学不丢失 |
 | I04 | Volta Dense Attention | PLANNED | D128、FP16 QKV、FP32 stats、Norm/RoPE、有效长度、可选 LSE |
@@ -31,7 +31,7 @@
 | 能力 | 状态 | 证据范围 |
 |---|---|---|
 | CUDA12.4 / GCC12 / CMake3.31.10 SM70 configure | PROBE | 配置成功；完整链接仍失败 |
-| fmt 12.1.0 / nvcc C++20 | PROBE | 8 种代表性格式通过；未接入原生引擎 |
+| fmt 12.1.0 / nvcc C++20 | PROBE | 原独立8种格式通过；后续 I01.2 已接入、17个源文件/调用方编译及10项格式断言通过（见实施记录） |
 | Volta WMMA | PROBE | 全 256 个结果正确，SASS 含 HMMA.884 |
 | cuBLAS / cuBLASLt FP16→FP32 | PROBE | 真实 H3 矩阵维度、合成输入、抽样数值及 GEMM 吞吐 |
 | VMM | PROBE | 6/6 设备本卡映射/读写/释放 |

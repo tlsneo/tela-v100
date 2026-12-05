@@ -1,0 +1,5 @@
+Repository: https://github.com/fmtlib/fmt
+Version: 12.1.0
+Commit: 407c905e45ad75fc29bf0f9bb7c5c2fd3475976f
+License: see LICENSE
+Unmodified subset: base.h, format.h, format-inl.h, format.cc, LICENSE.

@@ -1,4 +1,5 @@
 #include "models/qwen3vl/qwen3vl.h"
+#include "core/format.h"
 
 #include "core/log.h"
 #include "core/math.h"
@@ -13,7 +14,6 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
-#include <format>
 #include <fstream>
 #include <initializer_list>
 #include <stdexcept>
@@ -455,7 +455,7 @@ AllocatedHost allocate_host(WeightPrecision precision, int v_pieces, WalkLayer&&
       log("[tela:perf]", "event=text_weights_pin_fallback reason=host_ram_budget impact=pageable_bounce");
     }
     if (!out.host.is_pinned()) {
-      log("text_weights", std::format("host=pageable gb={:.2f} slot_mb={:.1f} (using pinned bounce staging)",
+      log("text_weights", h3::format("host=pageable gb={:.2f} slot_mb={:.1f} (using pinned bounce staging)",
                                         double(out.total) / 1e9, double(out.host.pieces.slot_bytes) / 1048576.0));
     }
   } else if (should_pin_host(out.total)) {
@@ -464,7 +464,7 @@ AllocatedHost allocate_host(WeightPrecision precision, int v_pieces, WalkLayer&&
       if (out.host.region && !out.host.region->is_pinned()) out.host.region.reset();
     } catch (const std::exception& ex) {
       perf::state().note("text_weights_unpinned", "pinned_alloc_failed_mmap");
-      log("[tela:perf]", std::format("event=text_weights_pin_fallback reason=pinned_alloc_failed impact=mmap_stream err={}",
+      log("[tela:perf]", h3::format("event=text_weights_pin_fallback reason=pinned_alloc_failed impact=mmap_stream err={}",
                                        ex.what()));
     }
   } else {
@@ -526,7 +526,7 @@ Host load(const Safetensors& checkpoint) {
     for (int layer = 0; layer < layers; ++layer)
       walk_layer(view, vision_pieces + layer, "model.layers." + std::to_string(layer) + ".");
     alloc.host.pieces.copies = view.take_copies();
-    log("text_weights", std::format("host=mmap gb={:.2f} slot_mb={:.1f} pieces={}",
+    log("text_weights", h3::format("host=mmap gb={:.2f} slot_mb={:.1f} pieces={}",
                                       double(alloc.total) / 1e9, double(alloc.host.pieces.slot_bytes) / 1048576.0,
                                       alloc.host.pieces.copies.size()));
     return std::move(alloc.host);
@@ -591,7 +591,7 @@ Host load_w4(const Safetensors& checkpoint, const fs::path& checkpoint_path) {
   }
 
   const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-  log("text_w4", std::format("mode={} fmt=w4g32 host={} gb={:.2f} slot_mb={:.1f} load_s={:.2f} cache={}",
+  log("text_w4", h3::format("mode={} fmt=w4g32 host={} gb={:.2f} slot_mb={:.1f} load_s={:.2f} cache={}",
                                hit ? "cache_hit" : "packed", alloc.host.is_pinned() ? "pinned" : "pageable",
                                double(alloc.total) / 1e9, double(alloc.host.pieces.slot_bytes) / 1048576.0, sec,
                                cache.empty() ? "off" : cache.filename().string()));

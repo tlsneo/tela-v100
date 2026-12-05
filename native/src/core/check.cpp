@@ -1,4 +1,5 @@
 #include "core/check.h"
+#include "core/format.h"
 #include "core/os.h"
 #include "core/parse.h"
 
@@ -7,7 +8,6 @@
 #include <charconv>
 #include <cstdio>
 #include <filesystem>
-#include <format>
 #include <fstream>
 #include <sstream>
 #include <unordered_map>
@@ -105,8 +105,10 @@ std::string readable_process_name(std::uint64_t pid, std::string_view fallback) 
         while (idx + 1 < args.size() && (args[idx] == "-m" || args[idx] == "-u" || args[idx].starts_with("-"))) ++idx;
       }
       name = short_path(args[idx]);
-      if (idx + 1 < args.size() && !args[idx + 1].starts_with("-") && args[idx + 1].size() <= 20)
-        name += " " + short_path(args[idx + 1]);
+      if (idx + 1 < args.size() && !args[idx + 1].starts_with("-") && args[idx + 1].size() <= 20) {
+        name.push_back(' ');
+        name += short_path(args[idx + 1]);
+      }
     }
   }
 #endif
@@ -234,19 +236,19 @@ GpuVramSnapshot query_vram(int device) {
 std::string format_oom(const GpuVramSnapshot& snap, std::string_view detail, std::uint64_t self_pid) {
   std::string out;
   const std::string gpu_label =
-      snap.name.empty() ? std::format("GPU {}", snap.device) : std::format("GPU {} ({})", snap.device, snap.name);
+      snap.name.empty() ? h3::format("GPU {}", snap.device) : h3::format("GPU {} ({})", snap.device, snap.name);
   if (snap.total_mib > 0) {
-    out = std::format("{} out of memory: {:.1f} / {:.1f} GiB free ({:.1f} GiB used)",
+    out = h3::format("{} out of memory: {:.1f} / {:.1f} GiB free ({:.1f} GiB used)",
                       gpu_label, double(snap.free_mib) / 1024.0, double(snap.total_mib) / 1024.0,
                       double(snap.used_mib) / 1024.0);
   } else {
-    out = std::format("{} out of memory", gpu_label);
+    out = h3::format("{} out of memory", gpu_label);
   }
-  if (!detail.empty()) out += std::format(" [{}]", detail);
+  if (!detail.empty()) out += h3::format(" [{}]", detail);
 
   if (!snap.processes.empty()) {
-    out += std::format("\n\n  top processes holding VRAM on GPU {}:\n", snap.device);
-    out += std::format("    {:<9} {:>11}  {}\n", "PID", "VRAM", "PROCESS");
+    out += h3::format("\n\n  top processes holding VRAM on GPU {}:\n", snap.device);
+    out += h3::format("    {:<9} {:>11}  {}\n", "PID", "VRAM", "PROCESS");
     const std::size_t shown = std::min(snap.processes.size(), k_max_oom_procs);
     std::uint64_t top_other_pid = 0;
     std::uint64_t top_other_mib = 0;
@@ -256,15 +258,15 @@ std::string format_oom(const GpuVramSnapshot& snap, std::string_view detail, std
       if (!is_self && top_other_pid == 0) top_other_pid = p.pid, top_other_mib = p.used_mib;
       const std::string vram = p.used_mib > 0 ? (format_commas(p.used_mib) + " MiB") : "n/a";
       const std::string pname = is_self ? (p.name + " (this process)") : p.name;
-      out += std::format("    {:<9} {:>11}  {}\n", p.pid, vram, pname);
+      out += h3::format("    {:<9} {:>11}  {}\n", p.pid, vram, pname);
     }
     if (snap.processes.size() > shown)
-      out += std::format("    ... and {} more\n", snap.processes.size() - shown);
+      out += h3::format("    ... and {} more\n", snap.processes.size() - shown);
     if (top_other_pid != 0 && top_other_mib >= 256) {
 #ifdef _WIN32
-      out += std::format("\n  free VRAM (e.g. taskkill /PID {} /F) or pass --device <n>", top_other_pid);
+      out += h3::format("\n  free VRAM (e.g. taskkill /PID {} /F) or pass --device <n>", top_other_pid);
 #else
-      out += std::format("\n  free VRAM (e.g. kill {}) or pass --device <n>", top_other_pid);
+      out += h3::format("\n  free VRAM (e.g. kill {}) or pass --device <n>", top_other_pid);
 #endif
     } else {
       out += "\n  lower --vram-budget (e.g. 6gb/12gb) or pass --device <n>";

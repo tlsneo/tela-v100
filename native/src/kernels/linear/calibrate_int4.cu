@@ -1,4 +1,5 @@
 #include "kernels/linear/calibrate_int4.h"
+#include "core/format.h"
 
 #include "core/bump.h"
 #include "core/check.h"
@@ -14,7 +15,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <format>
 #include <fstream>
 #include <limits>
 #include <numeric>
@@ -442,7 +442,7 @@ std::string compute_cache_key(const CacheKeyInputs& in, std::string_view tag_ove
     sha.update_str(tag_override);
   } else {
     const CalibrateOptions cfg = opts_override ? *opts_override : default_calibrate_options();
-    sha.update_str(std::format(
+    sha.update_str(h3::format(
         "h3_hsvdquant_w4a4_v4|rmid={}|rbnd={}|bblk={}|gamma={:.3f}|damp={:.4f}|iters={}|clip={:.3f}|dgptq={}|"
         "group={}|hadamard=walsh|alpha={:.3f}|stat=rms|",
         cfg.rank, cfg.boundary_rank, cfg.boundary_blocks, cfg.gamma, cfg.damping, cfg.iters, cfg.clip_w,
@@ -483,9 +483,9 @@ std::string compute_cache_key(const CacheKeyInputs& in, std::string_view tag_ove
     sha.update_str("|lora=");
     if (!e.path.empty() && std::filesystem::exists(e.path)) {
       hash_file_head_tail(sha, e.path);
-      sha.update_str(std::format(":{:.6f}", e.strength));
+      sha.update_str(h3::format(":{:.6f}", e.strength));
     } else {
-      sha.update_str(std::format("{}:{:.6f}:{}", e.name, e.strength, e.size));
+      sha.update_str(h3::format("{}:{:.6f}:{}", e.name, e.strength, e.size));
     }
   }
   if (!in.adapter_overlay.empty()) {

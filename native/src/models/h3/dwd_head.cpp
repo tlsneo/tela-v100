@@ -1,4 +1,5 @@
 #include "models/h3/dwd_head.h"
+#include "core/format.h"
 
 #include "core/bump.h"
 #include "core/check.h"
@@ -15,7 +16,6 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <format>
 #include <initializer_list>
 #include <stdexcept>
 #include <string>
@@ -471,7 +471,7 @@ std::unique_ptr<SolH3DWDHead> SolH3DWDHead::open(const std::filesystem::path& pa
   Bump a = Bump::over(impl->weights_arena.at(0), impl->weights_arena.capacity());
   impl->place_weights(a, st, num_layers, stream);
   gpu::sync_setup(stream);
-  log("dwd_head", std::format("loaded SolH3DWDHead layers={} format={} weights_mib={:.1f}",
+  log("dwd_head", h3::format("loaded SolH3DWDHead layers={} format={} weights_mib={:.1f}",
                               num_layers, impl->any_int8 ? "int8_convrot" : "bf16",
                               double(impl->weights_arena.capacity()) / (1024.0 * 1024.0)));
   return std::unique_ptr<SolH3DWDHead>(new SolH3DWDHead(std::move(impl)));

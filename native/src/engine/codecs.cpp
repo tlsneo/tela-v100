@@ -1,4 +1,5 @@
 #include "engine/codecs.h"
+#include "core/format.h"
 #include "engine/stages.h"
 
 #include "core/check.h"
@@ -16,7 +17,6 @@
 #include <cmath>
 #include <cstring>
 #include <filesystem>
-#include <format>
 #include <future>
 #include <mutex>
 #include <optional>
@@ -186,14 +186,14 @@ struct Codecs::Impl {
   std::unique_ptr<vae::Decoder> init_video_dec(std::unique_ptr<vae::Decoder> dec, bool is_int4) const {
     dec->set_tileshare(paths.is_vae_decode_tileshare);
     dec->set_vram_budget(vram_budget);
-    log("video_vae", std::format("loaded ViT3DDecoder file={} prec={}",
+    log("video_vae", h3::format("loaded ViT3DDecoder file={} prec={}",
                                  paths.video_vae_decode.filename().string(), is_int4 ? "w4a4" : "int8"));
     return dec;
   }
 
   std::unique_ptr<vae::ImageDecoder> init_image_dec(std::unique_ptr<vae::ImageDecoder> dec) const {
     dec->set_vram_budget(vram_budget);
-    log("image_vae", std::format("loaded MiniMaxH3ImageVAE file={} layers={} dim={} heads=16",
+    log("image_vae", h3::format("loaded MiniMaxH3ImageVAE file={} layers={} dim={} heads=16",
                                  paths.image_vae.filename().string(), dec->num_layers(), dec->dim()));
     return dec;
   }
@@ -784,7 +784,7 @@ Decoded Codecs::decode(const model::Result& result, const model::Request& reques
   } else if (impl_->use_image_vae(request.video_t)) {
     vae::ImageDecoder& dec_img = impl_->ensure_image_dec();
     const std::string fname = impl_->paths.image_vae.filename().string();
-    out.vae_label = std::format("{} (MiniMaxH3ImageVAE {}L {}d 2D)", fname, dec_img.num_layers(), dec_img.dim());
+    out.vae_label = h3::format("{} (MiniMaxH3ImageVAE {}L {}d 2D)", fname, dec_img.num_layers(), dec_img.dim());
     log("decode", "image_vae: " + out.vae_label);
     ensure_arena(arena, dec_img.scratch_bytes(request.video_h, request.video_w));
     out.frame_count = 1;
@@ -796,7 +796,7 @@ Decoded Codecs::decode(const model::Result& result, const model::Request& reques
     vae::Decoder& dec_vid = impl_->ensure_video_dec();
     const std::string fname = impl_->paths.video_vae_decode.filename().string();
     const char* prec = impl_->paths.is_vae_decode_int4 ? "w4a4" : "int8";
-    out.vae_label = std::format("{} (ViT3DDecoder {})", fname, prec);
+    out.vae_label = h3::format("{} (ViT3DDecoder {})", fname, prec);
     log("decode", "video_vae: " + out.vae_label);
     ensure_arena(arena, dec_vid.scratch_bytes(request.video_t, request.video_h, request.video_w));
     out.frame_count = vae::Decoder::output_frames(request.video_t);

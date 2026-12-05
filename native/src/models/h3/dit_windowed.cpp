@@ -1,4 +1,5 @@
 #include "models/h3/dit_sampler_internal.h"
+#include "core/format.h"
 
 #include "core/check.h"
 #include "core/cuda_raii.h"
@@ -15,7 +16,6 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
-#include <format>
 #include <memory>
 #include <numeric>
 #include <stdexcept>
@@ -454,7 +454,7 @@ Result render_sequential_windows(Model& model, const Request& base, std::span<co
       if (model.progress && model.progress->on_step_x0)
         model.progress->on_step_x0(model.progress->ctx, int(wi) * ctx.steps + step, int(windows.size()) * ctx.steps,
                                    b.denoised, true, ctx.win_t, base.video_h, base.video_w, double(ms_f), stream);
-      log("window_step", std::format("window={}/{} step={}/{} ms={:.1f} mode=pin", wi + 1, windows.size(), step + 1, ctx.steps, double(ms_f)));
+      log("window_step", h3::format("window={}/{} step={}/{} ms={:.1f} mode=pin", wi + 1, windows.size(), step + 1, ctx.steps, double(ms_f)));
     }
     if (!restore_reblock.per_win.empty()) {
       if (model.plan.reblock_cache) model.plan.reblock_cache->wait_d2h(stream);
@@ -628,7 +628,7 @@ Result render_blended_windows(Model& model, const Request& base, std::span<const
     result.step_ms.push_back(ms);
     if (model.progress && model.progress->on_step_x0)
       model.progress->on_step_x0(model.progress->ctx, step, ctx.steps, acc_video.data(), false, base.video_t, base.video_h, base.video_w, ms, stream);
-    log("window_step", std::format("step={}/{} windows={} ms={:.1f} seam_l1_mean={:.4f} seam_l1_max={:.4f}",
+    log("window_step", h3::format("step={}/{} windows={} ms={:.1f} seam_l1_mean={:.4f} seam_l1_max={:.4f}",
                                    step + 1, ctx.steps, windows.size(), ms, seam_pairs ? seam_sum / seam_pairs : 0.0, seam_max));
   }
 

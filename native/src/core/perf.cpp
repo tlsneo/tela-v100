@@ -1,7 +1,7 @@
 #include "core/perf.h"
+#include "core/format.h"
 
 #include <cstdio>
-#include <format>
 #include <string>
 
 namespace h3::perf {
@@ -10,7 +10,7 @@ namespace {
 std::string format_fusion(const Fusion& f) {
   if (!f.seen) return "N/A";
   if (!f.off) return "ON";
-  return std::format("OFF({})", f.reason ? f.reason : "unknown");
+  return h3::format("OFF({})", f.reason ? f.reason : "unknown");
 }
 
 void write_stderr(std::string_view line) {
@@ -54,22 +54,22 @@ std::string State::cuda_graph_summary() const {
   if (!cuda_graph.seen) return "N/A";
   if (cuda_graph.replays > 0) {
     if (cuda_graph.off_reason)
-      return std::format("ON(replays={},partial={})", cuda_graph.replays, cuda_graph.off_reason);
-    return std::format("ON(replays={})", cuda_graph.replays);
+      return h3::format("ON(replays={},partial={})", cuda_graph.replays, cuda_graph.off_reason);
+    return h3::format("ON(replays={})", cuda_graph.replays);
   }
-  return std::format("OFF({})", cuda_graph.off_reason ? cuda_graph.off_reason : "disabled");
+  return h3::format("OFF({})", cuda_graph.off_reason ? cuda_graph.off_reason : "disabled");
 }
 
 std::string State::ref_cache_summary() const {
   if (!ref_cache.active) return "OFF";
-  return std::format("ON(steps={},ref={}%)", ref_cache.steps, ref_cache.ref_pct);
+  return h3::format("ON(steps={},ref={}%)", ref_cache.steps, ref_cache.ref_pct);
 }
 
 void State::emit(int streamed_blocks, int total_blocks, double enc_ms, double dit_ms, double vae_ms,
                  double total_ms) const {
   const int text_ev = text_evictions.load(std::memory_order_relaxed);
   const int parks = heap_parks.load(std::memory_order_relaxed);
-  write_stderr(std::format(
+  write_stderr(h3::format(
       "[tela:perf] qkv_chunk={} quant_norm={} attn_gate={} swiglu_quant={} mlp_gate={} cuda_graph={} ref_cache={} "
       "text_evictions={} heap_parks={} streamed_blocks={}/{} overlap_encode={} "
       "enc={:.2f}s dit={:.2f}s vae={:.2f}s total={:.2f}s",
@@ -86,16 +86,16 @@ void State::emit(int streamed_blocks, int total_blocks, double enc_ms, double di
   for (const auto& [name, f] : {std::pair{"qkv_chunk", &qkv_chunk}, std::pair{"quant_norm", &quant_norm},
                                 std::pair{"attn_gate", &attn_gate}, std::pair{"swiglu_quant", &swiglu_quant},
                                 std::pair{"mlp_gate", &mlp_gate}}) {
-    if (f->warn_off) add_warn(std::format("{}=OFF({})", name, f->reason ? f->reason : "unknown"));
+    if (f->warn_off) add_warn(h3::format("{}=OFF({})", name, f->reason ? f->reason : "unknown"));
   }
   if (cuda_graph.warn_off)
-    add_warn(std::format("cuda_graph=OFF({})", cuda_graph.off_reason ? cuda_graph.off_reason : "unknown"));
-  if (text_ev > 0) add_warn(std::format("text_evictions={} (text_encoder evicted after encode_prompt)", text_ev));
-  if (parks > 0) add_warn(std::format("heap_parks={} ({})", parks, heap_park_reason ? heap_park_reason : "vram"));
+    add_warn(h3::format("cuda_graph=OFF({})", cuda_graph.off_reason ? cuda_graph.off_reason : "unknown"));
+  if (text_ev > 0) add_warn(h3::format("text_evictions={} (text_encoder evicted after encode_prompt)", text_ev));
+  if (parks > 0) add_warn(h3::format("heap_parks={} ({})", parks, heap_park_reason ? heap_park_reason : "vram"));
   {
     std::lock_guard<std::mutex> lk(notes_mu);
     for (const auto& [tag, info] : notes)
-      add_warn(std::format("{}(x{}: {})", tag, info.first, info.second ? info.second : "fallback"));
+      add_warn(h3::format("{}(x{}: {})", tag, info.first, info.second ? info.second : "fallback"));
   }
   if (!warns.empty()) write_stderr("[tela:perf:warn] " + warns);
 }

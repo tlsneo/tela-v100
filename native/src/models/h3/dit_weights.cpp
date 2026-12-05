@@ -1,4 +1,5 @@
 #include "models/h3/dit_graph.h"
+#include "core/format.h"
 #include "models/h3/dit_weights_internal.h"
 
 #include "core/bump.h"
@@ -17,7 +18,6 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
-#include <format>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -662,7 +662,7 @@ void load_non_block_weights(const Safetensors& file, const detail::Load& l, Weig
     w.video_head_bias = static_cast<const float*>(dev_b);
     w.video_head_dyn = static_cast<bf16*>(l.alloc(one_w * sizeof(bf16)));
     w.video_head_dyn_bias = static_cast<float*>(l.alloc(one_b * sizeof(float)));
-    log("pdd", std::format("loaded PDD video head bank: steps={} sigmas={} has_audio={}",
+    log("pdd", h3::format("loaded PDD video head bank: steps={} sigmas={} has_audio={}",
                            w.pdd_steps, w.pdd_sigmas.size(), w.has_audio ? "yes" : "no"));
   }
   if (w.has_audio) {
@@ -759,7 +759,7 @@ void stream_dit_blocks(Model& model, detail::Load& l, Heap& scratch, const std::
   }
   if (plan.offload_refiner || resident < block_count) {
     log("dit_load",
-        std::format("budget_mib={:.0f} refiner={} resident={}/{} heap_mapped_mib={:.1f} heap_used_mib={:.1f}",
+        h3::format("budget_mib={:.0f} refiner={} resident={}/{} heap_mapped_mib={:.1f} heap_used_mib={:.1f}",
                     double(plan.effective_budget_bytes) / (1024.0 * 1024.0), plan.offload_refiner ? "pinned" : "gpu",
                     resident, block_count, double(model.heap.mapped()) / (1024.0 * 1024.0),
                     double(model.heap.used()) / (1024.0 * 1024.0)));
@@ -833,7 +833,7 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
   stream_dit_blocks(model, l, scratch, checkpoint, self_contained_w4a4, self_contained_nvfp4, w4a4, linears, plan,
                     t_load_start);
   if (overlay_owner && l.overlay_hits > 0) {
-    log("adapter_overlay", std::format("applied {} weight overrides from {}", l.overlay_hits,
+    log("adapter_overlay", h3::format("applied {} weight overrides from {}", l.overlay_hits,
                                        w4a4.adapter_overlay.filename().string()));
   }
   uploader.drain();
@@ -877,7 +877,7 @@ void attach_branches(Model& model, const lora::Stack& stack, cudaStream_t stream
 
   gpu::sync_setup(stream);
   if (!w.branch_factors.empty()) {
-    log("lora_branch", std::format("attached {} factor pairs ({:.1f} MiB VRAM)", w.branch_factors.size(),
+    log("lora_branch", h3::format("attached {} factor pairs ({:.1f} MiB VRAM)", w.branch_factors.size(),
                                    double(total_bytes) / (1024.0 * 1024.0)));
   }
 }

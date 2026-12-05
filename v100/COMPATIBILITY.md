@@ -32,6 +32,8 @@
 
 17 个 native 源/应用文件使用 <format>；兼容层需处理标准库与 cache-key 格式。SM70 无原生 BF16/INT8/INT4/FP8/FP4 Tensor Core；ldmatrix、cp.async、cvt.pack 等现代指令必须隔离/替换。FP16 compute 应使用 Volta fragment/MMA 或已验证的库 GEMM，不能机械改 PTX。
 
+I01.2 更新：GCC12 下采用固定 fmt12.1.0 静态依赖及统一 h3::format，17个相关源/调用方实际编译通过，原3个 CUDA 标准库阻塞已解除；上述表为上游未修改基线，不覆盖历史。实现/验证见 [features/I01.2-format.md](features/I01.2-format.md)。现代 PTX 及完整链接/设备运行仍待后续任务。
+
 ## 权重兼容性初步基线
 
 所有8个文件的 header/offset/size 检查无错误。以下仅为特定结构合同调查，并非完整 loader 运行或模型质量验收。

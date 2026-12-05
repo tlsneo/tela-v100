@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/os.h"
+#include "core/format.h"
 #include "core/parse.h"
 #include "engine/banner.h"
 #include "engine/options.h"
@@ -17,7 +18,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
-#include <format>
 #include <fstream>
 #include <string>
 #include <string_view>
@@ -194,30 +194,30 @@ inline nlohmann::json doctor_to_json(const DoctorReport& r) {
 inline std::string format_doctor_text(const DoctorReport& r, bool is_colour) {
   namespace pal = engine::palette;
   const std::string_view sep = is_colour ? " \xc2\xb7 " : " | ";
-  const std::string mark = is_colour ? std::format("  {}  ", pal::sfumato_mark) : std::string("  .:=#  ");
-  auto fmt_gb = [](std::uint64_t b) { return std::format("{:.1f} GB", double(b) / (1024.0 * 1024.0 * 1024.0)); };
+  const std::string mark = is_colour ? h3::format("  {}  ", pal::sfumato_mark) : std::string("  .:=#  ");
+  auto fmt_gb = [](std::uint64_t b) { return h3::format("{:.1f} GB", double(b) / (1024.0 * 1024.0 * 1024.0)); };
   auto row = [&](int idx, std::string_view label, const std::string& value) {
     const std::string_view g = (idx < 4) ? std::string_view(mark) : std::string_view("        ");
-    return is_colour ? std::format("{}{}{:<10}{}  {}{}{}\n", g, pal::smoke500, label, pal::reset, pal::bone100, value, pal::reset)
-                     : std::format("{}{:<10}  {}\n", g, label, value);
+    return is_colour ? h3::format("{}{}{:<10}{}  {}{}{}\n", g, pal::smoke500, label, pal::reset, pal::bone100, value, pal::reset)
+                     : h3::format("{}{:<10}  {}\n", g, label, value);
   };
 
   std::string out = is_colour
-                        ? std::format("{}{}sfumato \xc2\xb7 tela doctor{}  {}v{} (abi v{}){}\n",
+                        ? h3::format("{}{}sfumato \xc2\xb7 tela doctor{}  {}v{} (abi v{}){}\n",
                                       mark, pal::bone_bold, pal::reset, pal::smoke400, H3_VERSION, h3_abi_version(), pal::reset)
-                        : std::format("{}sfumato - tela doctor  v{} (abi v{})\n", mark, H3_VERSION, h3_abi_version());
-  out += row(1, "gpu", r.cuda_ok ? std::format("{} (sm_{}){}{} / {} free{}{}", r.gpu_name, r.cc, sep,
+                        : h3::format("{}sfumato - tela doctor  v{} (abi v{})\n", mark, H3_VERSION, h3_abi_version());
+  out += row(1, "gpu", r.cuda_ok ? h3::format("{} (sm_{}){}{} / {} free{}{}", r.gpu_name, r.cc, sep,
                                                fmt_gb(r.vram_free_bytes), fmt_gb(r.vram_total_bytes), sep, r.support_status)
                                  : std::string("not detected (CUDA device unavailable)"));
   std::string res_str;
   for (std::size_t i = 0; i < r.resident_by_gb.size(); ++i)
-    res_str += (i ? std::string(sep) : std::string{}) + std::format("{}GB {}/50", r.resident_by_gb[i].first, r.resident_by_gb[i].second);
+    res_str += (i ? std::string(sep) : std::string{}) + h3::format("{}GB {}/50", r.resident_by_gb[i].first, r.resident_by_gb[i].second);
   out += row(2, "residency", res_str);
-  out += row(3, "host", r.ram_total_bytes > 0 ? std::format("{} / {} free RAM", fmt_gb(r.ram_avail_bytes), fmt_gb(r.ram_total_bytes)) : "unknown");
+  out += row(3, "host", r.ram_total_bytes > 0 ? h3::format("{} / {} free RAM", fmt_gb(r.ram_avail_bytes), fmt_gb(r.ram_total_bytes)) : "unknown");
   out += row(4, "models",
              r.models_dir.empty()
                  ? std::string("not found (create ~/.tela/models/{diffusion_models,text_encoders,vae,loras}, set TELA_MODELS, or pass --models <dir>)")
-                 : std::format("{}{}{} H3 checkpoints{}text={} vae_enc={} vae_dec={} image_vae={} audio={}",
+                 : h3::format("{}{}{} H3 checkpoints{}text={} vae_enc={} vae_dec={} image_vae={} audio={}",
                                r.models_dir.string(), sep, r.checkpoints.size(), sep,
                                r.has_text_encoder ? "ok" : "missing", r.has_video_vae_enc ? "ok" : "missing",
                                r.has_video_vae_dec ? (r.video_vae_dec_file.empty() ? "ok" : r.video_vae_dec_file) : "missing",
@@ -226,13 +226,13 @@ inline std::string format_doctor_text(const DoctorReport& r, bool is_colour) {
     std::string list;
     const std::size_t show = std::min<std::size_t>(r.checkpoints.size(), 4);
     for (std::size_t i = 0; i < show; ++i)
-      list += (i ? std::string(sep) : std::string{}) + std::format("{} [{} {}]", r.checkpoints[i].name, r.checkpoints[i].tag, fmt_gb(r.checkpoints[i].bytes));
-    if (r.checkpoints.size() > show) list += std::format(" (+{} more)", r.checkpoints.size() - show);
+      list += (i ? std::string(sep) : std::string{}) + h3::format("{} [{} {}]", r.checkpoints[i].name, r.checkpoints[i].tag, fmt_gb(r.checkpoints[i].bytes));
+    if (r.checkpoints.size() > show) list += h3::format(" (+{} more)", r.checkpoints.size() - show);
     out += row(5, "weights", list);
   }
   std::uint64_t cache_bytes = 0;
   for (const auto& k : r.cache_keys) cache_bytes += k.bytes;
-  std::string cache_str = std::format("{}{}{}{}{} keys ({})", r.cache_dir.string(), sep,
+  std::string cache_str = h3::format("{}{}{}{}{} keys ({})", r.cache_dir.string(), sep,
                                       r.cache_writable ? "writable" : "read-only", sep, r.cache_keys.size(), fmt_gb(cache_bytes));
   if (!r.cache_keys.empty()) {
     cache_str += " [";
@@ -242,10 +242,10 @@ inline std::string format_doctor_text(const DoctorReport& r, bool is_colour) {
     cache_str += "]";
   }
   out += row(6, "w4a4 cache", cache_str);
-  out += row(7, "assets", std::format("preset={}{}act_scales={}", r.preset_path.empty() ? "none" : r.preset_path.string(), sep,
+  out += row(7, "assets", h3::format("preset={}{}act_scales={}", r.preset_path.empty() ? "none" : r.preset_path.string(), sep,
                                       r.act_scales_path.empty() ? "missing" : r.act_scales_path.filename().string()));
   const std::string ff_short = r.ffmpeg_ok ? r.ffmpeg_version.substr(0, r.ffmpeg_version.find(" Copyright")) : "missing";
-  out += row(8, "media", std::format("ffmpeg={} ({}ffprobe={})", r.ffmpeg_ok ? "ok" : "missing",
+  out += row(8, "media", h3::format("ffmpeg={} ({}ffprobe={})", r.ffmpeg_ok ? "ok" : "missing",
                                      r.ffmpeg_ok ? ff_short + std::string(sep) : std::string{}, r.ffprobe_ok ? "ok" : "missing"));
   return out;
 }

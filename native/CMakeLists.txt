@@ -40,6 +40,29 @@ endif()
 
 find_package(CUDAToolkit REQUIRED)
 
+include(CheckSourceCompiles)
+set(h3_format_probe [[
+#include <format>
+#include <string>
+int main() { return std::format("{}", 42) == "42" ? 0 : 1; }
+]])
+check_source_compiles(CXX "${h3_format_probe}" H3_CXX_HAS_STD_FORMAT)
+if(H3_CXX_HAS_STD_FORMAT)
+  check_source_compiles(CUDA "${h3_format_probe}" H3_CUDA_HAS_STD_FORMAT)
+endif()
+
+add_library(h3_format INTERFACE)
+if(H3_CXX_HAS_STD_FORMAT AND H3_CUDA_HAS_STD_FORMAT)
+  message(STATUS "Tela formatting: std::format")
+else()
+  add_library(h3_fmt STATIC third_party/fmt/src/format.cc)
+  target_include_directories(h3_fmt SYSTEM PUBLIC third_party/fmt/include)
+  set_target_properties(h3_fmt PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
+  target_link_libraries(h3_format INTERFACE h3_fmt)
+  target_compile_definitions(h3_format INTERFACE H3_USE_FMT=1)
+  message(STATUS "Tela formatting: vendored fmt 12.1.0")
+endif()
+
 # One static library per folder, sources by glob so adding a file never edits the build; each links the folders
 # below it in the dependency graph. A source that needs an architecture-specific feature, in any folder, is named
 # *_120a.cu: it builds only when 120 is among the architectures (the dev and sm120 presets: a compile-only gate, as no
@@ -79,7 +102,7 @@ endfunction()
 h3_library(h3_core src/core/*.cpp src/core/*.cu)
 target_include_directories(h3_core PUBLIC src include)
 target_include_directories(h3_core SYSTEM PRIVATE third_party)  # nlohmann/json, for safetensors.cpp
-target_link_libraries(h3_core PUBLIC CUDA::cudart)
+target_link_libraries(h3_core PUBLIC CUDA::cudart h3_format)
 if(UNIX AND NOT APPLE)
   target_link_libraries(h3_core PRIVATE ${CMAKE_DL_LIBS})
 endif()
@@ -223,7 +246,7 @@ target_include_directories(tela_w4a4
   PUBLIC $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>
   PRIVATE src ${CUDAToolkit_INCLUDE_DIRS}
 )
-target_link_libraries(tela_w4a4 PRIVATE CUDA::cublasLt)
+target_link_libraries(tela_w4a4 PRIVATE CUDA::cublasLt h3_format)
 set_target_properties(tela_w4a4 PROPERTIES
   CUDA_RUNTIME_LIBRARY Static
   CXX_VISIBILITY_PRESET hidden
@@ -259,7 +282,7 @@ if(TARGET CUDA::nvml)
 endif()
 file(GLOB_RECURSE h3_vendored CONFIGURE_DEPENDS RELATIVE ${PROJECT_SOURCE_DIR}
   third_party/*.cu third_party/*.cuh third_party/*.cpp third_party/*.cc third_party/*.h third_party/*.hpp third_party/*.inl)
-list(FILTER h3_vendored EXCLUDE REGEX "^third_party/(nlohmann|stb|cutlass)/")
+list(FILTER h3_vendored EXCLUDE REGEX "^third_party/(nlohmann|stb|cutlass|fmt)/")
 list(APPEND h3_vendored "third_party/cutlass/ (CUTLASS headers: the INT8 GEMM)")  # one entry for the whole header library
 set(h3_vendored_lines "")
 foreach(path ${h3_vendored})
@@ -310,7 +333,9 @@ if(H3_TESTS)
       string(REGEX MATCH "^[a-z]+" target ${name})
     endif()
     add_executable(test_${name} ${file})
-    if(TARGET h3_${target})
+    if(label STREQUAL "cpu" AND target STREQUAL "core")
+      target_link_libraries(test_${name} PRIVATE h3_core)
+    elseif(TARGET h3_${target})
       target_link_libraries(test_${name} PRIVATE h3_${target} h3_gpu)
     else()
       target_link_libraries(test_${name} PRIVATE h3_gpu)
