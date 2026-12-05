@@ -1,0 +1,17 @@
+# V100 development changelog
+
+按日期追加，每个完成或部分完成的任务独立记录，关联 ROADMAP ID、FEATURES 状态、测试及 benchmarks 报告。实际 Git 提交以 git log 为准；不要杜撰哈希。保留失败和未运行项。
+
+## 2026-12-05 — Development documentation baseline
+
+- 建立正式 V100 开发档案，明确本机 research/ 不纳入版本控制；后续以 v100/ 为实施计划、特性和性能记录的唯一正式入口。
+- 迁入 21 项剩余任务、I01 实施拆分、平台及权重兼容性结论、独立 GPU/CPU 基线。保留可重放探针而非依赖 ignored research/。
+- 独立前期证据：43 个非 Blackwell CUDA 单元均尝试编译；27 个对象、16 个失败；FP16/FP32 GEMM、WMMA、六卡本卡 VMM、fmt 探针通过。详见 benchmarks/2026-12-05-sm70-baseline.md。
+- 未开始生产 SM70 后端；未完成完整链接、真实模型推理、多卡 NCCL 性能与现代 GPU 回归。
+- 下一步 I01.1–I01.2。目录整理不计作 I01 生产实现完成。
+
+## 2026-12-05 — Detailed feature scope
+
+- 增加 FEATURE_SCOPE.md，将开发目标细化为八大模块的可追踪能力，并关联既有 I/R 任务和验收条件；明确核心、扩展与候选技术的区别。
+- ROADMAP 补充 M1–M7 交付里程碑；更新 README/FEATURES 索引。仍为21项一级剩余任务，未新增生产实现，也未将任何生产能力标记为 VERIFIED。
+- 本次为开发前文档范围核对，不运行 GPU 测试，不改 native/ 或本地 research/。

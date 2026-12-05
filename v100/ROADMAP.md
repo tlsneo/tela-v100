@@ -1,0 +1,87 @@
+# V100 implementation roadmap
+
+更新：2026-12-05。唯一正式开发计划；`research/08-backlog.md` 保留为前期研究历史。优先级 P0 为关键路径，P1 为完整模型/并行，P2 为优化；任务 ID 沿用研究阶段，以便追踪原始证据。
+
+## 已完成的前置工作（不等于生产实现）
+
+| ID | 成果 | 证据 |
+|---|---|---|
+| R01–R06 | AC922 平台、模型、历史工作流、源码与上游基准调查 | COMPATIBILITY.md |
+| R08/R10/R11 | W8A16、NVFP4、SM70 Attention 关键参考源码与接口审计 | COMPATIBILITY.md |
+| R09/R09V | 44 CUDA 单元盘点；43 个非 Blackwell 单元实编 | 27 对象、16 失败、1 架构排除 |
+| R12 | 8 个实际 checkpoint 的结构和元数据初步核对 | COMPATIBILITY.md |
+| R14 | 独立 WMMA/GEMM、六卡 VMM、fmt C++20 实测 | benchmarks/2026-12-05-sm70-baseline.md |
+| R17/R18 | 外部参考项目清点与关键实现审计 | 本机 research/；目标代码复用前固定来源和许可 |
+| CPU references | H256/NVFP4 数学及 Ulysses 1/2/4/6、Ring LSE 合同 | benchmarks/probes/ |
+
+## 剩余任务（21 项）
+
+以下各项当前均为未完成。验收条件须细化为可复现测试，完成时更新 FEATURES 与 CHANGELOG。不能以编译单元成功或独立 probe 通过代替引擎验收。
+
+| ID | 优先级 | 任务 | 依赖 | 完成条件 |
+|---|---|---|---|---|
+| R07 | P0 | 核对旧 h3test 路径/软链接与当前工具链 | R01 | 只读确认真实路径及可复用构建，避免盲跑脚本 |
+| R10V | P0 | NVFP4 HMMA/TurboMind 真实大矩阵复验 | R10,R14 | GPU正确性、依赖编译、吞吐、显存、许可 |
+| R11V | P0 | Volta Attention 独立编译及mask/LSE | R11,R14 | dense生产shape实测、mask与LSE支持清单 |
+| R12V | P0/P1 | 真实tensor数据、完整loader与量化格式补充验证 | R12 | W8A16真实scale/逐层数值；Qwen packed INT4、Video FP16/INT8、Audio完整schema与LoRA；按需INT4/NVFP4真实权重与codec，保留原文件 |
+| R13 | P0 | 本地 Raylight 四+二并行及数值调用链 | R03 | 逐阶段标注 token/模态/时间/精度/collective，确定可移植算法 |
+| I01 | P0 | 架构dispatch、SM70源码隔离、format兼容层 | R09V,R14 | 固定fmt依赖/兼容接口、GCC12/CUDA12.4可链接基础目标，明确禁用未实现kernel，现代arch回归；实际Heap验证 |
+| I02 | P0 | W16A16/W8A16 + FP32 epilogue | R08,R12,I01 | 与真实/合成 reference 对照，实际 TC 证据 |
+| I03 | P0 | INT4、NVFP4、FP8 解码与 SVD/Hadamard | R10,R12,I02 | 不改 checkpoint 语义、完整/变换域一致性 |
+| I04 | P0 | SM70 dense Attention、Norm、RoPE、MLP | R11,I02 | 真实 H3 shape/mask/LSE/溢出测试通过 |
+| I05 | P1 | 单 Block 与最小端到端 H3 | I02,I04 | 逐层对照及小尺寸真实输出；单卡容量不足用明确 streaming |
+| I06 | P1 | Qwen3-VL、Image/Video/Audio VAE 与 PPC codec | I01,I05 | 逐组件验证，原帧和媒体对照、音画正确 |
+| R15 | P1 | NCCL P2P/All-to-All/AllGather 实测 | R07 | 组内/跨组吞吐、时延、rank绑定与失败行为 |
+| I07 | P1 | 原生 Device/Communicator、4+2 Ulysses4 | R13,R15,I04 | 单/多卡一致，真实四卡同层并行、无死锁 |
+| I08 | P1 | 压缩权重分片/异步预取 | I07 | 显存预算、缓存生命周期、局部/全局 gather 通过 |
+| I09 | P1 | 六卡 Ulysses padding | I07,I08 | 56→60 heads、token padding正确；6卡同时计算、实测速度 |
+| R16 | P1 | Spark 稀疏与分布式兼容 | I04,I07 | 全局/局部 plan、mask与cache语义明确 |
+| R19 | P1 | 补充Sana sol-engine分支、VSA/Spark内部、量化FSDP gather、外部column-major GEMM及缓存依赖 | R18 | 针对具体待移植接口固定来源、完成文件级许可与依赖审计；不安装整套环境 |
+| I10 | P2 | Ring6、U2×R3、拓扑/权重策略比较 | I09 | 通信/计算重叠和真实任务对照，选合适模式 |
+| I11 | P2 | Spark sparse / fused dequant GEMM / CUDA Graph | R16,I09 | 独立正确性、质量及性能增益，不破坏现有后端 |
+| I12 | P2 | Qwen/VAE 并行与时序 Halo、其他 H3 variants | I06,I09 | 真实音视频、双时间、分片边界验收 |
+| I13 | P2 | 完整 benchmark、稳定性、文档 | I06,I09 | 固定条件1/2/4/6卡、冷/warm、显存、失败恢复、质量及现代GPU回归 |
+
+## I01 — 第一阶段实施拆分
+
+I01 是下列子任务的父项，不重复计入 21 项总数。计划与接口选择是候选设计，尚未实现。
+
+| 子任务 | 内容 | 验收 |
+|---|---|---|
+| I01.1 | 固定上游基准，建立开发分支/干净构建约定 | 不覆盖旧构建或参考环境；源版本、工具链明确 |
+| I01.2 | GCC12 格式化兼容层与固定 fmt 依赖 | 标准库可用时保留标准路径；兼容 GCC12/CUDA12.4；17 个相关文件编译；格式及缓存 key 回归 |
+| I01.3 | SM70 capability、精度/执行 path 与目标隔离 | 保留现代 arch；不支持的 kernel/组合有明确错误，不选择 trap 路径 |
+| I01.4 | 基础库与可链接 SM70 目标 | 新干净 build tree；无 unresolved symbols、非法架构 PTX 或伪成功 stub；明确未实现功能 |
+| I01.5 | Heap、NUMA、设备/stream ownership 基础验证 | 实际 alloc/grow/release、错误回退、CPU DRAM 预算、每设备独立资源 |
+| I01.6 | 构建/测试/perf-lint 回归 | 保存命令、实际结果、限制；现代 GPU 回归未执行则标明 |
+
+## 执行顺序
+
+I01 → I02（原 Ref2VA INT8 真实权重）→ I03 / I04 → I05 / I06 → I07 / I08 / I09 → I10 / I11 / I12 → I13。R07、R12V、R11V、R13、R15 等按依赖独立推进。不要等到高级融合/稀疏优化才建立基础正确性。
+
+特别注意：完整 H3 至少需要 D128 DiT、D128 GQA Qwen 文本、D72 Qwen 视觉、D64 VAE/DWD，以及真实音视频 codec 验收。先取得可重放的单 Block/最小任务基准，再从已经验证过的历史四卡+两辅助卡方案扩展 Ulysses6。六卡方案和吞吐尚未实测。
+
+## 开发里程碑（M1–M7）
+
+里程碑用于判断实际可交付能力，和上面的21个任务不是重复计数。当前全部未完成；高级候选不要求为了凑齐列表而全部实现。
+
+| ID | 里程碑 | 验收标志 |
+|---|---|---|
+| M1 | 基础支持 | I01：POWER9/SM70 基础目标干净编译、链接，明确未实现能力 |
+| M2 | 核心计算 | I02/I03：真实 INT8/INT4/FP4 等可用权重合同与 FP16 TC 数值验证；无对应真实权重时标明阻塞，不假报通过 |
+| M3 | 单卡生成基线 | I04–I06：标准 H3 最小真实音视频生成，单卡阶段式 streaming/offload；完整编码/解码验收 |
+| M4 | 四卡生成 | I07：Ulysses4、真实同层并行、音视频输出及与基线正确性对照 |
+| M5 | 六卡生成 | I08/I09：压缩权重管理、Ulysses6、六张 V100 同层计算、实际性能 |
+| M6 | 高性能版本 | I10/I11（必要时 I12）：稀疏、融合、缓存及通信优化经同条件实测获益；不采纳无收益候选 |
+| M7 | 稳定版本 | I13：已声明支持范围的质量、性能、连续运行、失败恢复和兼容回归 |
+
+扩展模型与组件（I12）单独记录支持范围，不能用标准 H3 已通过代替 HyperFlow 等变体验收。详见 [FEATURE_SCOPE.md](FEATURE_SCOPE.md)。
+
+
+## 当前下一步
+
+I01.1–I01.2：先建立开发基线及 format 兼容层，随后明确 SM70 源码集合/dispatch；不先大范围重写 Tensor 或复制模型。
+
+## 任务完成记录约定
+
+每次提交前核对：任务 ID、实际改动文件、验证命令与退出状态、通过/失败/未运行的测试、性能报告（如适用）、剩余具体任务及建议下一步。提交信息引用任务 ID；历史 commit 通过 git log 追踪，禁止伪造 commit 哈希或声称未运行的测试已通过。

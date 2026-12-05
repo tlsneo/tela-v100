@@ -94,3 +94,13 @@ Printed automatically to `stderr` at the end of every `tela render` run:
 ## Apples-to-Apples Benchmarks
 
 - Every benchmark or comparison MUST be strictly apples-to-apples (identical task, inputs, resolution, frame count, attention/quant mode, and measured hardware — zero mixed workloads, zero unmeasured bars).
+
+## V100 / AC922 Development Records
+
+For all SM70 / POWER9 porting work, use the tracked [v100/](v100/README.md) directory as the canonical development record. Before changing code, read its ROADMAP, FEATURES, COMPATIBILITY and VALIDATION documents in addition to the upstream engineering guides above.
+
+- Keep research/ local and ignored; never commit raw research notes or rely on them as the sole source of reproducible evidence.
+- Maintain stable task IDs and concrete remaining tasks in v100/ROADMAP.md, actual feature support/verification in v100/FEATURES.md, and per-task records in v100/CHANGELOG.md.
+- Every feature, performance or quality change must preserve the actual commands, test scope, failures and untested limitations. Put performance/quality evaluations and reproducible small probes under v100/benchmarks/; retain previous baselines and compare strictly identical workloads.
+- Production implementation and tests remain in the upstream source/test layout. Do not mark a feature verified from standalone probes, successful object compilation or header inspection alone. Do not silently change model/quantization/quality semantics or bypass unsupported kernels.
+- Complete and validate one independently reviewable task per commit; update the corresponding V100 records with that task. Keep large logs, model weights, generated media, credentials and local research out of Git. No automatic push or changes to existing reference environments.
