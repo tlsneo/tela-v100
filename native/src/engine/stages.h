@@ -1,10 +1,12 @@
 #pragma once
 
 #include "core/arena.h"
-#include "core/config.h"
 #include "engine/codecopsd.h"
 #include "h3/engine.h"
+#include "models/h3/config.h"
 #include "models/h3/dit.h"
+#include "models/h3/refmod.h"
+#include "models/h3/video_vae.h"
 
 #include <cuda_runtime.h>
 
@@ -14,6 +16,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -57,10 +60,23 @@ struct Keyframe {
 struct KeyframeInputs {
   h3_picture first{};
   h3_picture last{};
+  std::vector<h3_picture> pinned;
 
   bool has_first() const { return first.rgb != nullptr || first.width > 0 || first.height > 0; }
   bool has_last() const { return last.rgb != nullptr || last.width > 0 || last.height > 0; }
-  bool empty() const { return !has_first() && !has_last(); }
+  bool has_pinned() const { return !pinned.empty(); }
+  bool empty() const { return !has_first() && !has_last() && !has_pinned(); }
+};
+struct Canvas {
+  std::vector<float> latent;
+  std::vector<float> mask;
+  int t = 0, h = 0, w = 0;
+  bool empty() const noexcept { return latent.empty(); }
+};
+struct RefModBlock {
+  refmod::Kind kind = refmod::Kind::image;
+  int t = 1, h = 0, w = 0;
+  std::vector<float> latent;
 };
 struct Encoded {
   Prompt prompt;
@@ -70,9 +86,21 @@ struct Encoded {
   Guide guide;
   Sound sound;
   std::vector<Keyframe> keyframes;
+  Canvas canvas;
+  std::vector<RefModBlock> refmods;
 };
 
 enum class AudioMode : std::uint8_t { forced, generate, none };
+enum class DiffDiffusion : std::uint8_t { auto_, on, off };
+
+struct MaskSpec {
+  std::filesystem::path path;
+  bool invert = false;
+  int grow_px = 0;
+  int feather_px = 0;
+  bool empty() const noexcept { return path.empty(); }
+  bool operator==(const MaskSpec&) const = default;
+};
 
 struct PackSettings {
   model::Sampler sampler = model::Sampler::lcm;
@@ -80,10 +108,17 @@ struct PackSettings {
   float shift_video = model::shift_video, shift_audio = model::shift_audio;
   double megapixels = 0.92;
   double guide_megapixels = 0.23;
+  bool has_explicit_guide_megapixels = false;
   std::optional<double> sheet_megapixels;
   float visual_aug = 0.999f, audio_aug = 1.f;
   AudioMode audio_mode = AudioMode::forced;
   bool is_image_model = false;
+  bool is_remake = false;
+  std::vector<int> pins;
+  float keyframe_until = 0.f;
+  float denoise = 1.f;
+  DiffDiffusion diff_diffusion = DiffDiffusion::auto_;
+  bool is_facefix = false;
 };
 
 struct SheetGeometry {
@@ -100,8 +135,12 @@ struct Geometry {
   std::vector<SheetGeometry> sheets;
   bool has_first_frame = false;
   bool has_last_frame = false;
+  bool is_remake = false;
+  std::vector<int> pins;
   int sound_cut = 0, sound_samples = 0;
   int reference_t = 0, reference_offset = 0;
+
+  bool has_keyframes() const { return has_first_frame || has_last_frame || !pins.empty(); }
 };
 
 std::vector<h3_picture> input_sheets(const h3_inputs& inputs);
@@ -111,6 +150,16 @@ Geometry geometry(const h3_inputs& inputs, const PackSettings& settings, const K
 std::pair<int, int> size_short_edge(int width, int height, int low, int high);
 
 int latent_frames(int frames);
+
+int round_up_frames(int frames);
+
+inline std::string_view trim(std::string_view text) {
+  constexpr std::string_view k_blanks = " \t\r\n";
+  const std::size_t first = text.find_first_not_of(k_blanks);
+  return first == std::string_view::npos ? "" : text.substr(first, text.find_last_not_of(k_blanks) - first + 1);
+}
+
+void check_file(const std::filesystem::path& file, const char* what);
 
 struct Decoded {
   std::vector<std::uint8_t> frames;
@@ -129,8 +178,7 @@ struct CodecPaths {
   std::filesystem::path tokenizer;
   std::filesystem::path models;
   bool is_vae_encode_int8 = true;
-  bool is_vae_decode_int4 = false;
-  bool is_vae_decode_tileshare = false;
+  vae::DecodePrecision vae_decode_precision = vae::DecodePrecision::int8;
   bool is_text_int4 = false;
   std::optional<std::size_t> vram_budget;
   std::optional<bool> is_preload_codecs;
@@ -180,15 +228,18 @@ class Codecs {
                        std::string_view picture_label = "<Picture %d>: ",
                        const KeyframeInputs* keyframes = nullptr);
   std::vector<Sheet> encode_sheets(const h3_inputs& inputs, const Geometry& geometry, Arena& arena, cudaStream_t stream);
-  Sheet encode_sheet(const h3_inputs& inputs, const Geometry& geometry, Arena& arena, cudaStream_t stream);
   std::vector<Keyframe> encode_keyframes(const KeyframeInputs& keyframes, const Geometry& geometry, Arena& arena,
                                          cudaStream_t stream);
   Guide encode_guide(const h3_inputs& inputs, const Geometry& geometry, Arena& arena, cudaStream_t stream);
+  std::vector<float> encode_canvas(const std::uint8_t* rgb, int frames, int height, int width, Arena& arena,
+                                   cudaStream_t stream);
+  std::size_t canvas_encode_scratch_bytes(int frames, int height, int width) const;
   Sound encode_sound(const h3_inputs& inputs, const Geometry& geometry, Arena& arena, cudaStream_t stream);
+  std::pair<std::vector<float>, int> encode_audio_ref(const float* pcm, int samples, int channels, int rate,
+                                                      Arena& arena, cudaStream_t stream);
 
   std::size_t encode_scratch_bytes(const Geometry& geometry, bool need_prompt, bool need_sheet, bool need_guide,
                                    bool need_sound, bool need_keyframes = false) const;
-  std::size_t guide_scratch_bytes(const Geometry& geometry) const;
   [[nodiscard]] PrefetchGuard prefetch(std::span<const Stage> stages, int threads = 4) const;
   std::size_t decode_scratch_bytes(int t, int h, int w, int audio_t = 0, AudioMode audio_mode = AudioMode::forced) const;
   Decoded decode(const model::Result& result, const model::Request& request, const h3_inputs& inputs,

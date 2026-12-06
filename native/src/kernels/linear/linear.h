@@ -77,6 +77,7 @@ struct Norm {
   const norm::Range* ranges = nullptr;
   int count = 0;
   std::optional<Residual> residual;
+  const std::int32_t* row_mod = nullptr;
 };
 
 struct Gate {
@@ -85,6 +86,7 @@ struct Gate {
   int stride = 0;
   const norm::Range* ranges = nullptr;
   int count = 0, begin = 0;
+  const std::int32_t* row_mod = nullptr;
 };
 
 struct SwiGLUBranch {
@@ -142,7 +144,6 @@ namespace int4 {
 inline constexpr int max_rank = 64;
 inline constexpr int default_rank = 32;
 inline constexpr int default_group_size = 256;
-inline constexpr int group_size = default_group_size;
 
 std::size_t weight_bytes(int rows, int cols, int rank = default_rank, int group = default_group_size);
 Weight place_weight(void* memory, int rows, int cols, int rank = default_rank, int group = default_group_size);
@@ -165,9 +166,6 @@ Coded multiply_swiglu_quantize(const Coded& x, const Weight& fc1, const Weight& 
 
 void quantize_residual_weight(const float* residual, int rows, int cols, float clip_ratio, std::uint8_t* q_weight,
                               __half* w_scale_nk, cudaStream_t stream, int group = default_group_size);
-
-void quantize_residual_weight_err(float* residual, int rows, int cols, float clip_ratio, std::uint8_t* q_weight,
-                                  __half* w_scale_nk, cudaStream_t stream, int group = default_group_size);
 void add_dequant_residual_weight(float* residual, int rows, int cols, const std::uint8_t* q_weight,
                                  const __half* w_scale_nk, cudaStream_t stream, int group = default_group_size);
 }

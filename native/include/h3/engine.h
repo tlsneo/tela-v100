@@ -11,6 +11,8 @@ extern "C" {
 #ifdef _WIN32
 #  ifdef H3_BUILDING_SHARED
 #    define H3_API __declspec(dllexport)
+#  elif defined(H3_STATIC)
+#    define H3_API
 #  else
 #    define H3_API __declspec(dllimport)
 #  endif
@@ -22,7 +24,7 @@ extern "C" {
 #  endif
 #endif
 
-#define H3_VERSION "0.4.10"
+#define H3_VERSION "0.4.27"
 #define H3_ABI_VERSION 2u
 
 typedef struct h3_engine h3_engine;

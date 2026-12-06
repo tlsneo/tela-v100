@@ -34,7 +34,6 @@
 #  include <fstream>
 #  include <fcntl.h>
 #  include <spawn.h>
-#  include <sys/ioctl.h>
 #  include <sys/mman.h>
 #  include <sys/stat.h>
 #  include <sys/wait.h>
@@ -348,7 +347,7 @@ std::size_t read_overlapped(HANDLE h, const fs::path& path, const char* tag, std
     ov.OffsetHigh = static_cast<DWORD>(pos >> 32);
     ov.hEvent = ev;
     DWORD got = 0;
-    // Pass nullptr for lpNumberOfBytesRead with async OVERLAPPED; result is fetched via GetOverlappedResult.
+    // Win32 async OVERLAPPED: lpNumberOfBytesRead must be nullptr (UB on pending I/O).
     const BOOL ok = ReadFile(h, static_cast<std::byte*>(dst) + done, static_cast<DWORD>(req), nullptr, &ov);
     DWORD err = ok ? ERROR_SUCCESS : GetLastError();
     if (ok || err == ERROR_IO_PENDING) {
@@ -421,6 +420,8 @@ struct MappedFile::DirectState {
 #  ifdef __linux__
   std::once_flag cached_open_once;
   int cached_fd = -1;
+  std::once_flag cache_fit_once;
+  bool cold_use_cached = false;
 #  endif
 #endif
   ~DirectState() noexcept {
@@ -442,7 +443,7 @@ MappedFile::MappedFile(const fs::path& path) : path_(path) {
   auto direct = std::make_unique<DirectState>();
 #ifdef _WIN32
   HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-                            FILE_ATTRIBUTE_NORMAL, nullptr);
+                            FILE_FLAG_OVERLAPPED, nullptr);
   if (file == INVALID_HANDLE_VALUE)
     throw std::runtime_error(path.string() + ": cannot open (win32 error " + std::to_string(GetLastError()) + ")");
   BY_HANDLE_FILE_INFORMATION info{};
@@ -504,7 +505,6 @@ MappedFile::MappedFile(const fs::path& path) : path_(path) {
     throw std::runtime_error(path.string() + ": cannot map: " + std::strerror(err));
   }
   data_ = static_cast<const std::byte*>(view);
-  fd_ = -1;
 #endif
   direct_ = std::move(direct);
 }
@@ -518,8 +518,6 @@ MappedFile::MappedFile(MappedFile&& other) noexcept
 #ifdef _WIN32
       file_handle_(std::exchange(other.file_handle_, nullptr)),
       map_handle_(std::exchange(other.map_handle_, nullptr)),
-#else
-      fd_(std::exchange(other.fd_, -1)),
 #endif
       direct_(std::move(other.direct_)) {
 }
@@ -533,8 +531,6 @@ MappedFile& MappedFile::operator=(MappedFile&& other) noexcept {
 #ifdef _WIN32
   file_handle_ = std::exchange(other.file_handle_, nullptr);
   map_handle_ = std::exchange(other.map_handle_, nullptr);
-#else
-  fd_ = std::exchange(other.fd_, -1);
 #endif
   direct_ = std::move(other.direct_);
   return *this;
@@ -560,19 +556,9 @@ void MappedFile::close() noexcept {
     ::munmap(const_cast<std::byte*>(data_), size_);
     data_ = nullptr;
   }
-  if (fd_ >= 0) {
-    ::close(fd_);
-    fd_ = -1;
-  }
 #endif
   size_ = 0;
   path_.clear();
-}
-
-void MappedFile::advise_sequential() const noexcept {
-#ifndef _WIN32
-  if (data_ && size_ > 0) ::madvise(const_cast<std::byte*>(data_), size_, MADV_SEQUENTIAL);
-#endif
 }
 
 void MappedFile::advise_dontneed(std::size_t offset, std::size_t bytes) const noexcept {
@@ -618,7 +604,7 @@ bool MappedFile::is_cached(std::size_t offset_bytes, std::size_t bytes) const no
       (void)sink;
       const auto elapsed_ns = static_cast<std::uint64_t>(
           std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
-      direct_->warm_cached = elapsed_ns * (std::size_t(1) << 20) < 600000ULL * probe_bytes;
+      direct_->warm_cached = elapsed_ns * (std::size_t(1) << 20) < 250000ULL * probe_bytes;
     } catch (...) {
       direct_->warm_cached = false;
     }
@@ -744,9 +730,36 @@ void MappedFile::read_direct(std::size_t aligned_offset_bytes, void* aligned_dst
 #endif
 }
 
+bool MappedFile::prefers_file_backed_tail() noexcept {
+#ifdef _WIN32
+  return true;
+#else
+  return false;
+#endif
+}
+
 bool MappedFile::prefers_cached_read() const noexcept {
 #if defined(_WIN32) || defined(__linux__)
   return direct_ && size_ > 0 && !path_.empty();
+#else
+  return false;
+#endif
+}
+
+bool MappedFile::prefers_cached_read_cold() const noexcept {
+#ifdef __linux__
+  if (!direct_ || size_ == 0 || path_.empty()) return false;
+  std::call_once(direct_->cache_fit_once, [&] {
+    const HostMemInfo mem = host_mem_info();
+    if (mem.total_bytes == 0) {
+      direct_->cold_use_cached = false;
+      return;
+    }
+    const std::size_t headroom = std::clamp(mem.total_bytes / 8, std::size_t(2) << 30, std::size_t(8) << 30);
+    const std::size_t avail = mem.effective_available_bytes();
+    direct_->cold_use_cached = avail > headroom && size_ <= (avail - headroom);
+  });
+  return direct_->cold_use_cached;
 #else
   return false;
 #endif
@@ -758,19 +771,15 @@ void MappedFile::read_cached(std::size_t offset_bytes, void* dst, std::size_t by
   if (!data_ || size_ == 0 || offset_bytes > size_ || bytes > size_ - offset_bytes)
     throw std::out_of_range("MappedFile::read_cached: range past end");
 #ifdef _WIN32
-  if (direct_ && !path_.empty()) {
-    std::call_once(direct_->cached_open_once, [&] {
-      HANDLE h = CreateFileW(path_.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-                             FILE_FLAG_OVERLAPPED | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-      if (h != INVALID_HANDLE_VALUE) direct_->cached_handle = h;
-    });
-    HANDLE h = static_cast<HANDLE>(direct_->cached_handle);
-    if (h && h != INVALID_HANDLE_VALUE) {
-      (void)read_overlapped(h, path_, "SEQUENTIAL_SCAN", offset_bytes, dst, bytes, bytes, 0, nullptr);
-      return;
-    }
-  }
-#elif defined(__linux__)
+  std::call_once(direct_->cached_open_once, [&] {
+    HANDLE h = ReOpenFile(file_handle_, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                          FILE_FLAG_OVERLAPPED | FILE_FLAG_SEQUENTIAL_SCAN);
+    if (h != INVALID_HANDLE_VALUE) direct_->cached_handle = h;
+  });
+  HANDLE h = direct_->cached_handle ? direct_->cached_handle : file_handle_;
+  (void)read_overlapped(h, path_, "cached", offset_bytes, dst, bytes, bytes, 0, nullptr);
+#else
+#ifdef __linux__
   if (direct_ && !path_.empty()) {
     std::call_once(direct_->cached_open_once, [&] {
       const int fd = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC);
@@ -801,6 +810,7 @@ void MappedFile::read_cached(std::size_t offset_bytes, void* dst, std::size_t by
   }
 #endif
   copy_stream(dst, data_ + offset_bytes, bytes);
+#endif
 }
 
 Process::Process(const std::vector<std::string>& args, bool pipe_stdin, bool pipe_stdout, bool merge_stderr) {
@@ -1030,7 +1040,7 @@ void* alloc_host_huge(std::size_t bytes) {
   if (base + span > start + mapped)
     ::munmap(reinterpret_cast<void*>(start + mapped), (base + span) - (start + mapped));
   void* ptr = reinterpret_cast<void*>(start);
-  // Gate MADV_HUGEPAGE on free >=2 MiB buddy blocks so defrag=[madvise] never triggers synchronous compact_stall.
+  // Gate MADV_HUGEPAGE on free >=2 MiB buddy blocks so THP defrag=[madvise] never stalls.
   constexpr std::size_t k_buddy_headroom_bytes = std::size_t(512) << 20;
   const bool use_huge =
       mapped <= std::numeric_limits<std::size_t>::max() - k_buddy_headroom_bytes &&
@@ -1171,8 +1181,6 @@ std::size_t host_mem_total_bytes() noexcept { return host_mem_info().total_bytes
 
 std::size_t host_mem_available_bytes() noexcept { return host_mem_info().available_bytes; }
 
-std::size_t host_commit_available_bytes() noexcept { return host_mem_info().commit_available_bytes; }
-
 std::size_t host_pin_limit_bytes() noexcept {
   if (const auto parsed = parse_env_mb_bytes("H3_HOST_PIN_LIMIT_MB")) return *parsed;
   const std::size_t total = host_mem_total_bytes();
@@ -1283,28 +1291,6 @@ bool is_tty(int fd) noexcept {
   return ::_isatty(fd) != 0;
 #else
   return ::isatty(fd) != 0;
-#endif
-}
-
-int terminal_cols(int fd) noexcept {
-  if (fd < 0) return 0;
-#ifdef _WIN32
-  HANDLE h = INVALID_HANDLE_VALUE;
-  if (fd == 1) h = GetStdHandle(STD_OUTPUT_HANDLE);
-  else if (fd == 2) h = GetStdHandle(STD_ERROR_HANDLE);
-  else {
-    const std::intptr_t osf = ::_get_osfhandle(fd);
-    if (osf != -1) h = reinterpret_cast<HANDLE>(osf);
-  }
-  if (h == INVALID_HANDLE_VALUE || h == nullptr) return 0;
-  CONSOLE_SCREEN_BUFFER_INFO info{};
-  if (!GetConsoleScreenBufferInfo(h, &info)) return 0;
-  const int cols = int(info.srWindow.Right) - int(info.srWindow.Left) + 1;
-  return cols > 0 ? cols : 0;
-#else
-  struct winsize ws {};
-  if (::ioctl(fd, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0) return int(ws.ws_col);
-  return 0;
 #endif
 }
 

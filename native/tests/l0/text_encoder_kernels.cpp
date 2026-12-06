@@ -18,6 +18,20 @@ using test_gpu::DeviceBuf;
 using test_gpu::Rng;
 using test_gpu::sz;
 
+std::vector<__nv_bfloat16> rms_norm_bf16_ref(const std::vector<float>& h, const std::vector<__nv_bfloat16>& weight,
+                                             int rows, int cols, float eps) {
+  std::vector<__nv_bfloat16> out(sz(rows, cols));
+  for (int r = 0; r < rows; ++r) {
+    const float* x = h.data() + sz(r, cols);
+    __nv_bfloat16* y = out.data() + sz(r, cols);
+    double ss = 0.0;
+    for (int c = 0; c < cols; ++c) ss += double(x[c]) * double(x[c]);
+    const float inv = 1.0f / std::sqrt(float(ss / double(cols)) + eps);
+    for (int c = 0; c < cols; ++c) y[c] = __float2bfloat16_rn(x[c] * inv * __bfloat162float(weight[sz(c)]));
+  }
+  return out;
+}
+
 void check_rms_norm_quantize_int8(Rng& rng, int rows) {
   constexpr int cols = text_encoder::hidden;
   constexpr float eps = 1e-6f;
@@ -26,16 +40,15 @@ void check_rms_norm_quantize_int8(Rng& rng, int rows) {
 
   const DeviceBuf<float> d_x(x_host);
   const DeviceBuf<__nv_bfloat16> d_w(w_host);
-  DeviceBuf<__nv_bfloat16> d_normed(sz(rows, cols));
+  const DeviceBuf<__nv_bfloat16> d_normed(rms_norm_bf16_ref(x_host, w_host, rows, cols, eps));
   const std::size_t bytes = linear::coded_bytes(linear::Format::int8, linear::Input::plain, rows, cols);
   DeviceBuf<std::uint8_t> d_ref(bytes), d_fus(bytes), d_fus2(bytes);
 
-  text_encoder::rms_norm_bf16(d_x.ptr, d_w.ptr, rows, eps, d_normed.ptr, 0);
   const linear::Coded ref =
       linear::quantize(linear::Format::int8, linear::Path::base, linear::Input::plain, d_normed.ptr, rows, cols,
                        d_ref.ptr, 0);
   const linear::Coded fus = text_encoder::rms_norm_quantize_int8(d_x.ptr, d_w.ptr, rows, eps, d_fus.ptr, 0);
-  const linear::Coded fus2 = text_encoder::rms_norm_quantize_int8(d_x.ptr, d_w.ptr, rows, eps, d_fus2.ptr, 0);
+  text_encoder::rms_norm_quantize_int8(d_x.ptr, d_w.ptr, rows, eps, d_fus2.ptr, 0);
   CUDA_CHECK(cudaDeviceSynchronize());
 
   require(fus.rows == rows && fus.cols == cols, "rms_norm_quantize_int8 shape mismatch");
@@ -69,8 +82,7 @@ void check_rms_norm_quantize_int8(Rng& rng, int rows) {
 }
 
 int main() {
-  return check::run("text_encoder_kernels", [] {
-    test_gpu::require_cuda();
+  return test_gpu::run("text_encoder_kernels", [] {
     Rng rng(0x51573356ULL);
     for (int rows : {1, 17, 128, 300}) check_rms_norm_quantize_int8(rng, rows);
   });

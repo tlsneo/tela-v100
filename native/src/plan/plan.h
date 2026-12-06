@@ -46,8 +46,15 @@ struct Settings {
 
 int resolve_qkv_chunk(const Settings& settings, int rows, std::size_t l2_bytes);
 
+struct ModelDims {
+  int blocks = 0;
+  int heads = 0;
+  int head_dim = 0;
+  int hidden = 0;
+};
+
 struct Position {
-  int step = 0, steps = 0, block = 0;
+  int step = 0, steps = 0, block = 0, blocks = 0;
   const layout::Layout* layout = nullptr;
 };
 
@@ -84,24 +91,22 @@ std::string ref_cache_mode_label(const Settings& settings);
 void record_ref_cache_perf(const Settings& settings, const layout::Layout& layout, int steps,
                            const Resources& resources);
 
-int reuse_max_blocks(const Settings& settings);
-int reuse_max_blocks(const Settings& settings, const layout::Layout& layout);
+int reuse_max_blocks(const Settings& settings, int blocks);
+int reuse_max_blocks(const Settings& settings, const layout::Layout& layout, int blocks);
 
-int reuse_blocks_for_step(const Settings& settings, int step, int steps);
+int reuse_blocks_for_step(const Settings& settings, int step, int steps, int blocks);
 int reuse_blocks_for_step(const Settings& settings, const Position& at);
 
 attn::Rows decide_rows(const Settings& settings, const Position& at);
 
-float rel_l1_distance(const float* curr, const float* prev, std::size_t count);
-void forecast_x0(const float* prev, const float* prev2, float* out, std::size_t count, float alpha);
 bool should_skip_step(const Settings& settings, int step, int steps, float last_rel_l1, bool have_metric,
                       bool have_prev2, int consec_skips, float last_audio_rel_l1 = 0.f, bool check_audio = false);
 
-std::size_t state_bytes(const Settings& settings, const layout::Layout& layout, int heads);
+std::size_t state_bytes(const Settings& settings, const layout::Layout& layout, const ModelDims& dims);
 std::size_t scratch_bytes(const Settings& settings, const layout::Layout& layout, int heads);
 
-void begin(const Settings& settings, const layout::Layout& layout, int heads, Resources& resources, void* state,
-           cudaStream_t stream);
+void begin(const Settings& settings, const layout::Layout& layout, const ModelDims& dims, Resources& resources,
+           void* state, cudaStream_t stream);
 
 attn::Rows begin_block(const Settings& settings, const Position& at, Resources& resources, void* state,
                        __nv_bfloat16* h, cudaStream_t stream);
@@ -112,33 +117,38 @@ attn::Plan make(const Settings& settings, const Position& at, const attn::Rows& 
 void finish(const Settings& settings, const Position& at, const attn::Plan& plan, Resources& resources, void* state,
             __nv_bfloat16* out, cudaStream_t stream);
 
-bool set(Settings& settings, std::string_view key, std::string_view value);
+bool set(Settings& settings, std::string_view key, std::string_view value, int max_blocks);
 
 int warmup_steps(const Settings& settings, int steps);
 
-std::vector<std::int32_t> dense_order(const layout::Layout& layout, int heads);
-attn::Plan make_dense(const Position& at, const attn::Args& args, void* state);
-int spark_sparse_rows(const layout::Layout& layout);
-attn::Plan make_spark(const Settings& settings, const Position& at, const attn::Rows& rows, const attn::Args& args,
-                      ReblockCache* reblock_cache, void* state, void* scratch, cudaStream_t stream);
+namespace dense {
+std::vector<std::int32_t> order(const layout::Layout& layout, int heads);
+attn::Plan make(const Position& at, const attn::Args& args, void* state);
+}
 
 struct SparkOrder {
   std::vector<std::int32_t> rows;
   int sparse_rows = 0;
 };
-SparkOrder spark_order(const layout::Layout& layout);
-
-std::size_t spark_state_bytes(const layout::Layout& layout, int heads);
-std::size_t spark_scratch_bytes(const layout::Layout& layout, int heads);
-void begin_spark(const layout::Layout& layout, int heads, void* state, cudaStream_t stream,
-                 bool active_samples_only = false);
 struct SparkTables {
   const std::int32_t* order = nullptr;
   const std::int32_t* q_samples = nullptr;
   const std::int32_t* sample_slot = nullptr;
   int sparse_rows = 0, sample_count = 0;
 };
-SparkTables spark_tables(const layout::Layout& layout, int heads, const void* spark_state);
+
+namespace spark {
+int sparse_rows(const layout::Layout& layout);
+SparkOrder order(const layout::Layout& layout);
+std::size_t state_bytes(const layout::Layout& layout, int heads);
+std::size_t scratch_bytes(const layout::Layout& layout, int heads);
+void begin(const layout::Layout& layout, int heads, void* state, cudaStream_t stream,
+           bool active_samples_only = false);
+SparkTables tables(const layout::Layout& layout, int heads, const void* spark_state);
+attn::Plan make(const Settings& settings, const Position& at, const attn::Rows& rows, const attn::Args& args,
+                ReblockCache* reblock_cache, void* state, void* scratch, cudaStream_t stream);
+}
+
 bool is_dense_step(const Settings& settings, const Position& at);
 std::size_t dense_state_bytes(const layout::Layout& layout, int heads);
 

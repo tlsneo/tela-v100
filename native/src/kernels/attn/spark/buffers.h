@@ -52,14 +52,19 @@ void quantize(const Source& src, const Dims& dims, const std::int32_t* query_per
               const std::int32_t* order, const Buffers& buffers, cudaStream_t stream);
 
 void quantize_qkv_fast(const Source& src, const Dims& dims, const std::int32_t* query_permutation,
-                       const std::int32_t* order, const Buffers& buffers, int h0, int g_heads, cudaStream_t stream);
+                       const std::int32_t* order, const Buffers& buffers, cudaStream_t stream);
 void quantize_and_summarize_kv(const Source& src, const Dims& dims, const std::int32_t* key_permutation,
                                const std::int32_t* order, const Buffers& buffers, cudaStream_t stream,
-                               bool is_fp8_v = false, bool fuse_pool = false, int h0 = 0, int g_heads = -1);
+                               bool is_fp8_v = false, bool fuse_pool = false);
 void route(const Dims& dims, const Buffers& buffers, cudaStream_t stream);
 void run_exact(const Dims& dims, const std::int32_t* query_permutation, const std::int32_t* order, const Buffers& buffers,
-               __nv_bfloat16* out, cudaStream_t stream);
-void run_exact(const Dims& dims, const std::int32_t* query_permutation, const std::int32_t* order, const Buffers& buffers,
                __nv_bfloat16* out, Path path, cudaStream_t stream, bool v_already_fp8 = false);
+
+void run_spark_fp4_120a(const Source& src, const Dims& dims, const std::int32_t* query_permutation,
+                        const std::int32_t* key_permutation, const std::int32_t* order, const Buffers& buffers,
+                        __nv_bfloat16* out, Fp4PvMode pv_mode, cudaStream_t stream);
+void run_exact_fp4_from_int8_120a(const Dims& dims, const std::int32_t* query_permutation, const std::int32_t* order,
+                                  const Buffers& buffers, __nv_bfloat16* out, Fp4PvMode pv_mode, cudaStream_t stream,
+                                  bool v_already_fp8);
 
 }

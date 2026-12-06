@@ -1,17 +1,24 @@
 #pragma once
 
+#include "core/cuda_raii.h"
+
 #include <cuda_runtime.h>
 
 #include <cstddef>
+#include <exception>
 #include <memory>
 #include <utility>
 #include <vector>
 
 namespace h3 {
 
+namespace os { class MappedFile; }
+class PinnedUploader;
+
 struct Copy {
   const std::byte* host = nullptr;
   std::size_t offset = 0, bytes = 0;
+  const os::MappedFile* file = nullptr;
 };
 
 class Pinned {
@@ -122,7 +129,7 @@ class Ring {
     int piece_ = -1;
   };
 
-  Ring(const Pieces& pieces, int slots, std::byte* device, cudaStream_t compute);
+  Ring(const Pieces& pieces, int slots, std::byte* device, cudaStream_t compute, PinnedUploader* uploader = nullptr);
   ~Ring() noexcept;
   Ring(const Ring&) = delete;
   Ring& operator=(const Ring&) = delete;
@@ -135,13 +142,16 @@ class Ring {
 
  private:
   const Pieces& pieces_;
+  PinnedUploader* uploader_;
   int slots_;
   std::byte* device_;
-  cudaStream_t compute_, copy_ = nullptr;
-  std::vector<cudaEvent_t> copied_, freed_;
+  cudaStream_t compute_;
+  std::vector<gpu::Event> copied_, freed_;
+  gpu::Stream copy_;
   int issued_ = 0, released_ = 0;
+  std::exception_ptr issue_error_;
   void issue();
-  void issue_nothrow() noexcept;
+
 };
 
 }

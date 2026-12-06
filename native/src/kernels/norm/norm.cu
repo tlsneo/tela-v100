@@ -1,4 +1,5 @@
 #include "kernels/norm/norm.h"
+#include "kernels/norm/find_mod.cuh"
 
 #include "core/check.h"
 #include "core/math.h"
@@ -53,12 +54,6 @@ __device__ __forceinline__ float block_reduce_sum_n(float val, float* shared) {
 
 __device__ __forceinline__ float block_reduce_sum(float val, float* shared) {
   return block_reduce_sum_n<block_threads>(val, shared);
-}
-
-__device__ __forceinline__ int find_mod(const Range* ranges, int count, int row) {
-  for (int r = 0; r < count; ++r)
-    if (row >= ranges[r].begin && row < ranges[r].end) return ranges[r].mod;
-  return 0;
 }
 
 __device__ __forceinline__ Floats8 unpack(uint4 raw) {
@@ -140,22 +135,32 @@ __global__ void project_kernel(const float* __restrict__ curve, int n, const uin
   }
 }
 
-template <int Threads, int MaxPerThread>
+template <bool PerRow, int Threads, int MaxPerThread>
 __global__ void __launch_bounds__(Threads)
 modulate_cta_kernel(const uint4* __restrict__ x, const uint4* __restrict__ weight, float eps, const float* shift,
-                    const float* scale, int stride, const Range* ranges, int count, int width,
-                    uint4* __restrict__ out) {
+                    const float* scale, int stride,
+                    const std::conditional_t<PerRow, std::int32_t, Range>* __restrict__ spec, int count_or_rows,
+                    int width, uint4* __restrict__ out) {
   constexpr int n_warps = Threads / warp_size;
   __shared__ float shared[2][n_warps];
+  [[maybe_unused]] __shared__ int s_mod[2];
   const int vectors = width / vector_width;
   const int tid = int(threadIdx.x), warp = tid >> 5, lane = tid & 31;
   const std::uint64_t pol = l2::policy<l2::Evict::first>();
   int buf = 0;
-  for (int r = 0; r < count; ++r) {
-    const Range range = ranges[r];
-    const float* row_shift = shift + std::size_t(range.mod) * stride;
-    const float* row_scale = scale + std::size_t(range.mod) * stride;
-    for (int row = range.begin + int(blockIdx.x); row < range.end; row += int(gridDim.x)) {
+  for (int r = 0; r < (PerRow ? 1 : count_or_rows); ++r) {
+    int begin = 0, end = count_or_rows;
+    const float* range_shift = nullptr;
+    const float* range_scale = nullptr;
+    if constexpr (!PerRow) {
+      const Range range = spec[r];
+      begin = range.begin;
+      end = range.end;
+      const std::size_t mod_off = std::size_t(range.mod) * stride;
+      range_shift = shift + mod_off;
+      range_scale = scale + mod_off;
+    }
+    for (int row = begin + int(blockIdx.x); row < end; row += int(gridDim.x)) {
       const uint4* in = x + std::size_t(row) * vectors;
       uint4 held[MaxPerThread];
       float sum = 0.f;
@@ -172,10 +177,20 @@ modulate_cta_kernel(const uint4* __restrict__ x, const uint4* __restrict__ weigh
 #pragma unroll
       for (int offset = 16; offset > 0; offset >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, offset);
       if (lane == 0) shared[buf][warp] = sum;
+      if constexpr (PerRow) {
+        if (tid == 0) s_mod[buf] = spec[row];
+      }
       __syncthreads();
       float total_ss = 0.f;
 #pragma unroll
       for (int w = 0; w < n_warps; ++w) total_ss += shared[buf][w];
+      const float* row_shift = range_shift;
+      const float* row_scale = range_scale;
+      if constexpr (PerRow) {
+        const std::size_t mod_off = std::size_t(s_mod[buf]) * stride;
+        row_shift = shift + mod_off;
+        row_scale = scale + mod_off;
+      }
       buf ^= 1;
       const float inverse = rsqrtf(total_ss / float(width) + eps);
       uint4* dst = out + std::size_t(row) * vectors;
@@ -193,6 +208,28 @@ modulate_cta_kernel(const uint4* __restrict__ x, const uint4* __restrict__ weigh
         }
       }
     }
+  }
+}
+
+__global__ void __launch_bounds__(block_threads)
+gate_rows_kernel(uint4* __restrict__ x, const uint4* __restrict__ y, const float* gate, int stride,
+                 const std::int32_t* __restrict__ row_mod, int rows, int width) {
+  const std::size_t vectors = width / vector_width;
+  const std::size_t total = std::size_t(rows) * vectors;
+  const std::size_t thread = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::size_t threads = std::size_t(gridDim.x) * blockDim.x;
+  const std::uint64_t pol = l2::policy<l2::Evict::first>();
+  for (std::size_t i = thread; i < total; i += threads) {
+    const int row = int(i / vectors);
+    const std::size_t v = i % vectors;
+    const float* row_gate = gate + std::size_t(row_mod[row]) * stride;
+    const Floats8 a = unpack(l2::ld_rw<l2::Evict::first>(x + i, pol));
+    const Floats8 b = unpack(l2::ld_stream<l2::Evict::first>(y + i, pol));
+    const Floats8 g = load_floats(row_gate + v * vector_width);
+    Floats8 result;
+#pragma unroll
+    for (int k = 0; k < vector_width; ++k) result.v[k] = fmaf(b.v[k], g.v[k], a.v[k]);
+    l2::st16<l2::Evict::first>(x + i, pack(result), pol);
   }
 }
 
@@ -358,11 +395,11 @@ __global__ void __launch_bounds__(block_threads)
 ada_norm_kernel(__nv_bfloat16* h, const __nv_bfloat16* __restrict__ res_y, const float* __restrict__ res_gate,
                 const __nv_bfloat16* __restrict__ weight, float eps, const float* __restrict__ shift,
                 const float* __restrict__ scale, int stride, const Range* __restrict__ ranges, int count,
-                int row_begin, int row_count, int cols, __nv_bfloat16* out) {
+                const std::int32_t* __restrict__ row_mod, int row_begin, int row_count, int cols, __nv_bfloat16* out) {
   const int local = int(blockIdx.x);
   if (local >= row_count) return;
   const int row = row_begin + local;
-  const std::size_t mod_off = (ranges && count > 0) ? (std::size_t(find_mod(ranges, count, row)) * stride) : 0;
+  const std::size_t mod_off = (row_mod || (ranges && count > 0)) ? (std::size_t(find_mod(ranges, count, row_mod, row)) * stride) : 0;
   __nv_bfloat16* hr = h + std::size_t(row) * cols;
   __nv_bfloat16* yr = out + std::size_t(local) * cols;
   __shared__ float shared[block_threads / warp_size];
@@ -404,14 +441,14 @@ ada_norm_kernel(__nv_bfloat16* h, const __nv_bfloat16* __restrict__ res_y, const
 
 __global__ void __launch_bounds__(block_threads)
 gate_broadcast_vec8_kernel(uint4* __restrict__ h, const uint4* __restrict__ y, const float* __restrict__ scale,
-                           int stride, const Range* __restrict__ ranges, int count, int row_begin, int rows,
-                           int vec_cols) {
+                           int stride, const Range* __restrict__ ranges, int count,
+                           const std::int32_t* __restrict__ row_mod, int row_begin, int rows, int vec_cols) {
   const int vc = int(blockIdx.x) * block_threads + threadIdx.x;
   if (vc >= vec_cols) return;
   const std::uint64_t pol = l2::policy<l2::Evict::first>();
   for (int local = int(blockIdx.y); local < rows; local += int(gridDim.y)) {
     const std::size_t mod_off =
-        (ranges && count > 0) ? (std::size_t(find_mod(ranges, count, row_begin + local)) * stride) : 0;
+        (row_mod || (ranges && count > 0)) ? (std::size_t(find_mod(ranges, count, row_mod, row_begin + local)) * stride) : 0;
     const std::size_t idx = std::size_t(local) * vec_cols + vc;
     const Floats8 hv = unpack(l2::ld_rw<l2::Evict::first>(h + idx, pol));
     const Floats8 yv = unpack(l2::ld_stream<l2::Evict::first>(y + idx, pol));
@@ -431,13 +468,14 @@ gate_broadcast_vec8_kernel(uint4* __restrict__ h, const uint4* __restrict__ y, c
 __global__ void __launch_bounds__(block_threads)
 gate_broadcast_kernel(__nv_bfloat16* __restrict__ h, const __nv_bfloat16* __restrict__ y,
                       const float* __restrict__ scale, int stride, const Range* __restrict__ ranges, int count,
-                      int row_begin, int rows, int cols) {
+                      const std::int32_t* __restrict__ row_mod, int row_begin, int rows, int cols) {
   const std::size_t total = std::size_t(rows) * cols;
   const std::size_t i = std::size_t(blockIdx.x) * block_threads + threadIdx.x;
   if (i >= total) return;
   const int local = int(i / std::size_t(cols));
   const int c = int(i % std::size_t(cols));
-  const std::size_t mod_off = (ranges && count > 0) ? (std::size_t(find_mod(ranges, count, row_begin + local)) * stride) : 0;
+  const std::size_t mod_off =
+      (row_mod || (ranges && count > 0)) ? (std::size_t(find_mod(ranges, count, row_mod, row_begin + local)) * stride) : 0;
   const float g = scale ? scale[mod_off + c] : 1.f;
   h[i] = __float2bfloat16_rn(fmaf(__bfloat162float(y[i]), g, __bfloat162float(h[i])));
 }
@@ -586,6 +624,54 @@ void launch_act(T* x, std::size_t count, cudaStream_t stream) {
   CUDA_CHECK(cudaGetLastError());
 }
 
+template <bool PerRow, int Threads, int MaxPerThread>
+void dispatch_modulate(const uint4* x, const uint4* weight, float eps, const float* shift, const float* scale,
+                       int stride, const std::conditional_t<PerRow, std::int32_t, Range>* spec, int count_or_rows,
+                       int width, uint4* out, cudaStream_t stream) {
+  auto k = modulate_cta_kernel<PerRow, Threads, MaxPerThread>;
+  k<<<resident_blocks_cached<Threads>(k), Threads, 0, stream>>>(
+      x, weight, eps, shift, scale, stride, spec, count_or_rows, width, out);
+}
+
+template <bool PerRow>
+void launch_modulate(const __nv_bfloat16* x, const __nv_bfloat16* weight, float eps, const float* shift,
+                     const float* scale, int stride,
+                     const std::conditional_t<PerRow, std::int32_t, Range>* spec, int count_or_rows, int width,
+                     __nv_bfloat16* out, cudaStream_t stream) {
+  if constexpr (PerRow) {
+    if (count_or_rows <= 0) return;
+  }
+  require_vectors(x, "x", width);
+  require_vectors(weight, "weight", width);
+  require_vectors(out, "out", width);
+  require_vectors(shift, "shift", width);
+  require_vectors(scale, "scale", width);
+  const int vectors = width / vector_width;
+  if (vectors > 3 * block_threads)
+    throw std::invalid_argument(PerRow ? "norm: modulate_rows holds rows up to 6144 wide"
+                                       : "norm: modulate holds rows up to 6144 wide");
+  const auto* xv = reinterpret_cast<const uint4*>(x);
+  const auto* wv = reinterpret_cast<const uint4*>(weight);
+  auto* ov = reinterpret_cast<uint4*>(out);
+  constexpr int k_norm_threads = 224;
+  if (width % 256 == 0) {
+    const int n_groups = width / 256;
+    if (n_groups <= 7) dispatch_modulate<PerRow, k_norm_threads, 1>(xv, wv, eps, shift, scale, stride, spec, count_or_rows, width, ov, stream);
+    else if (n_groups <= 14) dispatch_modulate<PerRow, k_norm_threads, 2>(xv, wv, eps, shift, scale, stride, spec, count_or_rows, width, ov, stream);
+    else if (n_groups <= 21) dispatch_modulate<PerRow, k_norm_threads, 3>(xv, wv, eps, shift, scale, stride, spec, count_or_rows, width, ov, stream);
+    else dispatch_modulate<PerRow, k_norm_threads, 4>(xv, wv, eps, shift, scale, stride, spec, count_or_rows, width, ov, stream);
+  } else if (vectors <= block_threads) {
+    dispatch_modulate<PerRow, block_threads, 1>(xv, wv, eps, shift, scale, stride, spec, count_or_rows, width, ov, stream);
+  } else if (vectors <= 2 * block_threads) {
+    dispatch_modulate<PerRow, block_threads, 2>(xv, wv, eps, shift, scale, stride, spec, count_or_rows, width, ov, stream);
+  } else if constexpr (PerRow) {
+    dispatch_modulate<PerRow, k_norm_threads, 4>(xv, wv, eps, shift, scale, stride, spec, count_or_rows, width, ov, stream);
+  } else {
+    dispatch_modulate<PerRow, block_threads, 3>(xv, wv, eps, shift, scale, stride, spec, count_or_rows, width, ov, stream);
+  }
+  CUDA_CHECK(cudaGetLastError());
+}
+
 }
 
 void project_adaln(const float* curve, int n, const __nv_bfloat16* w, const float* bias, int outputs, float* out,
@@ -600,44 +686,13 @@ void project_adaln(const float* curve, int n, const __nv_bfloat16* w, const floa
 void modulate(const __nv_bfloat16* x, const __nv_bfloat16* weight, float eps, const float* shift,
               const float* scale, int stride, const Range* ranges, int count, int width, __nv_bfloat16* out,
               cudaStream_t stream) {
-  require_vectors(x, "x", width);
-  require_vectors(weight, "weight", width);
-  require_vectors(out, "out", width);
-  require_vectors(shift, "shift", width);
-  require_vectors(scale, "scale", width);
-  const int vectors = width / vector_width;
-  if (vectors > 3 * block_threads)
-    throw std::invalid_argument("norm: modulate holds rows up to 6144 wide");
-  const auto* xv = reinterpret_cast<const uint4*>(x);
-  const auto* wv = reinterpret_cast<const uint4*>(weight);
-  auto* ov = reinterpret_cast<uint4*>(out);
-  constexpr int kNormThreads = 224;
-  if (width % 256 == 0) {
-    const int n_groups = width / 256;
-    if (n_groups <= 7) {
-      modulate_cta_kernel<kNormThreads, 1><<<resident_blocks_cached<kNormThreads>(modulate_cta_kernel<kNormThreads, 1>), kNormThreads, 0, stream>>>(
-          xv, wv, eps, shift, scale, stride, ranges, count, width, ov);
-    } else if (n_groups <= 14) {
-      modulate_cta_kernel<kNormThreads, 2><<<resident_blocks_cached<kNormThreads>(modulate_cta_kernel<kNormThreads, 2>), kNormThreads, 0, stream>>>(
-          xv, wv, eps, shift, scale, stride, ranges, count, width, ov);
-    } else if (n_groups <= 21) {
-      modulate_cta_kernel<kNormThreads, 3><<<resident_blocks_cached<kNormThreads>(modulate_cta_kernel<kNormThreads, 3>), kNormThreads, 0, stream>>>(
-          xv, wv, eps, shift, scale, stride, ranges, count, width, ov);
-    } else {
-      modulate_cta_kernel<kNormThreads, 4><<<resident_blocks_cached<kNormThreads>(modulate_cta_kernel<kNormThreads, 4>), kNormThreads, 0, stream>>>(
-          xv, wv, eps, shift, scale, stride, ranges, count, width, ov);
-    }
-  } else if (vectors <= block_threads) {
-    modulate_cta_kernel<block_threads, 1><<<resident_blocks_cached(modulate_cta_kernel<block_threads, 1>), block_threads, 0, stream>>>(
-        xv, wv, eps, shift, scale, stride, ranges, count, width, ov);
-  } else if (vectors <= 2 * block_threads) {
-    modulate_cta_kernel<block_threads, 2><<<resident_blocks_cached(modulate_cta_kernel<block_threads, 2>), block_threads, 0, stream>>>(
-        xv, wv, eps, shift, scale, stride, ranges, count, width, ov);
-  } else {
-    modulate_cta_kernel<block_threads, 3><<<resident_blocks_cached(modulate_cta_kernel<block_threads, 3>), block_threads, 0, stream>>>(
-        xv, wv, eps, shift, scale, stride, ranges, count, width, ov);
-  }
-  CUDA_CHECK(cudaGetLastError());
+  launch_modulate<false>(x, weight, eps, shift, scale, stride, ranges, count, width, out, stream);
+}
+
+void modulate_rows(const __nv_bfloat16* x, const __nv_bfloat16* weight, float eps, const float* shift,
+                   const float* scale, int stride, const std::int32_t* row_mod, int rows, int width,
+                   __nv_bfloat16* out, cudaStream_t stream) {
+  launch_modulate<true>(x, weight, eps, shift, scale, stride, row_mod, rows, width, out, stream);
 }
 
 void gate(__nv_bfloat16* x, const __nv_bfloat16* y, const float* gate, int stride, const Range* ranges, int count,
@@ -647,6 +702,17 @@ void gate(__nv_bfloat16* x, const __nv_bfloat16* y, const float* gate, int strid
   require_vectors(gate, "gate", width);
   gate_kernel<<<resident_blocks_cached(gate_kernel), block_threads, 0, stream>>>(
       reinterpret_cast<uint4*>(x), reinterpret_cast<const uint4*>(y), gate, stride, ranges, count, width);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void gate_rows(__nv_bfloat16* x, const __nv_bfloat16* y, const float* gate, int stride,
+               const std::int32_t* row_mod, int rows, int width, cudaStream_t stream) {
+  if (rows <= 0) return;
+  require_vectors(x, "x", width);
+  require_vectors(y, "y", width);
+  require_vectors(gate, "gate", width);
+  gate_rows_kernel<<<resident_blocks_cached(gate_rows_kernel), block_threads, 0, stream>>>(
+      reinterpret_cast<uint4*>(x), reinterpret_cast<const uint4*>(y), gate, stride, row_mod, rows, width);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -702,14 +768,15 @@ void add_inplace(__nv_bfloat16* dst, const __nv_bfloat16* src, std::size_t count
 
 void ada_norm_slice(__nv_bfloat16* h, const __nv_bfloat16* res_y, const float* res_gate, const __nv_bfloat16* weight,
                     float eps, const float* shift, const float* scale, int stride, const Range* ranges, int count,
-                    int row_begin, int row_count, int cols, bool center_mean, __nv_bfloat16* out, cudaStream_t stream) {
+                    int row_begin, int row_count, int cols, bool center_mean, __nv_bfloat16* out, cudaStream_t stream,
+                    const std::int32_t* row_mod) {
   if (row_count <= 0 || cols <= 0) return;
   if (center_mean) {
     ada_norm_kernel<true><<<row_count, block_threads, 0, stream>>>(
-        h, res_y, res_gate, weight, eps, shift, scale, stride, ranges, count, row_begin, row_count, cols, out);
+        h, res_y, res_gate, weight, eps, shift, scale, stride, ranges, count, row_mod, row_begin, row_count, cols, out);
   } else {
     ada_norm_kernel<false><<<row_count, block_threads, 0, stream>>>(
-        h, res_y, res_gate, weight, eps, shift, scale, stride, ranges, count, row_begin, row_count, cols, out);
+        h, res_y, res_gate, weight, eps, shift, scale, stride, ranges, count, row_mod, row_begin, row_count, cols, out);
   }
   CUDA_CHECK(cudaGetLastError());
 }
@@ -727,7 +794,8 @@ void layer_ada_broadcast(const __nv_bfloat16* x, const __nv_bfloat16* weight, fl
 }
 
 void gate_broadcast(__nv_bfloat16* h, const __nv_bfloat16* y, const float* scale, int rows, int cols,
-                    cudaStream_t stream, int stride, const Range* ranges, int count, int row_begin) {
+                    cudaStream_t stream, int stride, const Range* ranges, int count, int row_begin,
+                    const std::int32_t* row_mod) {
   if (rows <= 0 || cols <= 0) return;
   const bool aligned16 = (cols % vector_width == 0) &&
                          (reinterpret_cast<std::uintptr_t>(h) % 16 == 0) &&
@@ -738,12 +806,12 @@ void gate_broadcast(__nv_bfloat16* h, const __nv_bfloat16* y, const float* scale
     const dim3 grid(static_cast<unsigned>(blocks_for(vec_cols, block_threads)),
                     static_cast<unsigned>(std::min(rows, 65535)));
     gate_broadcast_vec8_kernel<<<grid, block_threads, 0, stream>>>(
-        reinterpret_cast<uint4*>(h), reinterpret_cast<const uint4*>(y), scale, stride, ranges, count, row_begin, rows,
-        vec_cols);
+        reinterpret_cast<uint4*>(h), reinterpret_cast<const uint4*>(y), scale, stride, ranges, count, row_mod,
+        row_begin, rows, vec_cols);
   } else {
     const std::size_t total = std::size_t(rows) * cols;
     gate_broadcast_kernel<<<blocks_for(total, block_threads), block_threads, 0, stream>>>(
-        h, y, scale, stride, ranges, count, row_begin, rows, cols);
+        h, y, scale, stride, ranges, count, row_mod, row_begin, rows, cols);
   }
   CUDA_CHECK(cudaGetLastError());
 }

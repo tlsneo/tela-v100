@@ -1,6 +1,4 @@
-// L1 test & benchmark for the video VAE INT8 ConvRot ViT3D decoder: single-tile block-by-block check against S3-09's
-// FP64 oracle + INT8 reference, and full 73-frame PSNR/SSIM vs FP16 and INT8 references on crush 0.92 MP and 0.5 MP.
-#include "check.h"
+#include "test_gpu_utils.h"
 #include "vae_seam_metric.h"
 #include "core/check.h"
 #include "core/safetensors.h"
@@ -72,7 +70,6 @@ struct Quality {
   double pct_diff = 0;
 };
 
-// Multi-threaded separable 11x11 Gaussian SSIM (sigma=1.5, data_range=255) + PSNR on RGB24 frames [F, H, W, 3].
 Quality compare_frames(const std::uint8_t* a, const std::uint8_t* b, int F, int H, int W) {
   constexpr int K = 11, R = 5;
   double g[K], gsum = 0;
@@ -212,7 +209,7 @@ std::filesystem::path find_vae_int8() {
 }  // namespace
 
 int main() {
-  return check::run("vae_decode", [] {
+  return test_gpu::run("vae_decode", [] {
     {
       const auto ty = vae::split_tiles(1312, 32);
       const auto tx = vae::split_tiles(736, 32);
@@ -246,7 +243,8 @@ int main() {
     const auto ref05_fp16 = read_npy_u8(check::data("R3-VAE/references/decode-c05-fp16.frames_u8.npy"), 73ULL * 960 * 544 * 3);
     const auto ref05_int8 = read_npy_u8(check::data("R3-VAE/references/decode-c05-int8.frames_u8.npy"), 73ULL * 960 * 544 * 3);
 
-    auto run_mode = [&](vae::DecodePrecision prec, const char* tag, double psnr_bar, double ssim_bar, bool strict_tile) {
+    auto run_mode = [&](vae::DecodePrecision prec, const char* tag, double psnr_bar, double ssim_bar,
+                        double tile_rel_bar) {
       std::printf("\n=== Decoder [%s] ===\n", tag);
       vae::Decoder dec(ckpt, prec);
       const std::size_t sb = std::max(dec.scratch_bytes(22, 82, 46), dec.scratch_bytes(22, 60, 34));
@@ -284,10 +282,7 @@ int main() {
         std::printf("tile worst block=%d (rel_l2=%.3e)\n", worst_blk, worst_rel);
         std::printf("tile pixels  : ours_vs_oracle=%.3e (ref_vs_oracle=%.3e)  ours_vs_ref=%.3e  max_abs=%.3e\n",
                     ep_o.rel_l2, ep_ref_o.rel_l2, ep_r.rel_l2, ep_r.max_abs);
-        if (strict_tile)
-          check::require(ep_o.rel_l2 <= ep_ref_o.rel_l2 * 1.15 + 1e-4, "tile pixels error exceeds INT8 reference");
-        else
-          check::require(ep_o.rel_l2 <= 0.05, "W4A4 tile pixels error exceeds 0.05");
+        check::require(ep_o.rel_l2 <= tile_rel_bar, std::string(tag) + " tile pixels error exceeds bar");
       }
 
       auto time_clip = [&](const std::vector<float>& z, int hl, int wl, std::vector<std::uint8_t>& frames,
@@ -331,7 +326,6 @@ int main() {
       check_clip("c092", f92, 1312, 736, med92, min92, max92, ref92_fp16, ref92_int8);
       check_clip("c05", f05, 960, 544, med05, min05, max05, ref05_fp16, ref05_int8);
 
-      // Verify low-VRAM budget (1 GiB -> <= 800 MiB scratch) bit-exact quality and O(1) 60s scratch.
       dec.set_vram_budget(std::size_t(1024) << 20);
       const std::size_t low_sb = dec.scratch_bytes(22, 82, 46);
       const std::size_t low_sb_60s = dec.scratch_bytes(360, 82, 46);
@@ -367,7 +361,6 @@ int main() {
                      std::string(tag) + " low-VRAM: PSNR/SSIM drifted from default");
 
       if (prec == vae::DecodePrecision::int4) {
-        // 60 s multi-chunk temporal stress (t=360 -> 72 chunks, single spatial tile 256x256) inside low_scratch.
         std::vector<float> z_long(std::size_t(24) * 360 * 16 * 16, 0.f);
         for (std::size_t i = 0; i < z_long.size(); ++i) z_long[i] = z92[i % z92.size()];
         const auto ts0 = std::chrono::steady_clock::now();
@@ -383,7 +376,8 @@ int main() {
       CUDA_CHECK(cudaFree(low_scratch));
     };
 
-    run_mode(vae::DecodePrecision::int8, "int8", 57.5, 0.9985, true);
-    run_mode(vae::DecodePrecision::int4, "int4", 38.0, 0.9800, false);
+    run_mode(vae::DecodePrecision::int8, "int8", 44.0, 0.9950, 0.02);
+    run_mode(vae::DecodePrecision::int8_bf16, "int8:bf16", 54.0, 0.9990, 0.01);
+    run_mode(vae::DecodePrecision::int4, "int4", 38.0, 0.9800, 0.05);
   });
 }

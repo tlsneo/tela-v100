@@ -12,7 +12,7 @@ Zero-Python C++20/CUDA engine ([`sfumato-ai/tela`](https://github.com/sfumato-ai
 ### Readiness, Install & Weights
 
 ```bash
-tela --version       # sfumato tela 0.4.10 (abi v2)
+tela --version       # sfumato tela 0.4.27 (abi v2)
 tela doctor --json   # GPU, sm_arch, VRAM, 6-24 GB residency, models, cache, ffmpeg/ffprobe
 ```
 
@@ -55,13 +55,19 @@ huggingface-cli download Lakonik/pi-H3 \
   pi_h3_1_5_4step_dwd_adapter_int8_convrot.safetensors pi_h3_1_5_2step_dwd_adapter_int8_convrot.safetensors \
   pi_h3_1_5_4step_adapter/diffusion_pytorch_model.safetensors \
   --local-dir "$TELA_MODELS/loras"
+
+# Optional: Viggle Remake INT8 checkpoints (character swap & video editing)
+huggingface-cli download Viggle/Viggle-Remake \
+  int8/viggle_remake_swap_pruned_int8_convrot.safetensors \
+  int8/viggle_remake_edit_pruned_int8_convrot.safetensors --local-dir /tmp/viggle-dl
+mv /tmp/viggle-dl/int8/viggle_remake_*.safetensors "$TELA_MODELS/diffusion_models/"
 ```
 
 Put `pika_h3_flex_ref2va_v1_bf16.safetensors` in `$TELA_MODELS/loras/` for 6-step Ref2VA/I2V (else use 25-step `--sampler euler --lora none`). Optional 21 GB Ref2VA oracle (`Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors`) goes in `$TELA_MODELS/diffusion_models/`.
 
 ### Defaults & Rules (Verified Against `main`)
 
-- **Precision & checkpoint auto-selection:** `dit=int8` for INT8 checkpoints, **`dit=w4a8` automatically** for self-contained INT4 checkpoints (`minimax-h3-*-int4.safetensors`), and **`dit=nvfp4` automatically** on Blackwell (`sm_120` RTX 5090 / RTX PRO 6000, `sm_121` DGX Spark) for NVFP4 checkpoints (`minimax-h3-*-nvfp4.safetensors`, `12.83 GB`). Pass **`--quant dit=nvfp4a8`** on the same `12.83 GB` NVFP4 checkpoint for 8-bit MXFP8 activations (`W4A8-FP`, higher fidelity). On Blackwell you can also pass `--quant dit=nvfp4` or `dit=nvfp4a8` with an INT8/BF16 checkpoint to fold `:fold` LoRAs and quantize on the fly at load time. Loading an NVFP4 checkpoint or passing `dit=nvfp4`/`dit=nvfp4a8` outside `sm_120`/`sm_121` fails fast with an actionable error. `vae-video-dec=int8`, `vae-video-enc=int8`, `text=int8`; `attn-dense`/`attn-sparse`=`fp8` on `sm_89+` (`int8` on `sm_86`, or set both via `attn=fp8|int8`). Do not use or recommend `dit=w4a4`: `dit=w4a4` and `vae-video-dec=int4` (`s4x4` MMA) are rejected on `sm_90+`.
+- **Precision & checkpoint auto-selection:** `dit=int8` for INT8 checkpoints, **`dit=w4a8` automatically** for self-contained INT4 checkpoints (`minimax-h3-*-int4.safetensors`), and **`dit=nvfp4` automatically** on Blackwell (`sm_120` RTX 5090 / RTX PRO 6000, `sm_121` DGX Spark) for NVFP4 checkpoints (`minimax-h3-*-nvfp4.safetensors`, `12.83 GB`). Pass **`--quant dit=nvfp4a8`** on the same `12.83 GB` NVFP4 checkpoint for 8-bit MXFP8 activations (`W4A8-FP`, higher fidelity), or **`--quant attn=fp4`** (or `attn-dense=fp4` / `attn-sparse=fp4`) on Blackwell for micro-scaled NVFP4 Dense + Spark attention. On Blackwell you can also pass `--quant dit=nvfp4` or `dit=nvfp4a8` with an INT8/BF16 checkpoint to fold `:fold` LoRAs and quantize on the fly at load time. Loading an NVFP4 checkpoint or passing `dit=nvfp4`/`dit=nvfp4a8`/`attn=fp4` outside `sm_120`/`sm_121` fails fast with an actionable error. `vae-video-dec=int8` (INT8 linear + INT8 self-attention, default; pass `vae-video-dec=int8:bf16` for BF16 FlashAttention), `vae-video-enc=int8`, `text=int8`; `attn-dense`/`attn-sparse`=`fp8` on `sm_89+` (`int8` on `sm_86`, or set both via `attn=fp4|fp8|int8`). Do not use or recommend `dit=w4a4`: `dit=w4a4` and `vae-video-dec=int4` (`s4x4` MMA) are rejected on `sm_90+`.
 - **Spark (`--spark on`):** Enabled in `presets/default.txt` only when `--checkpoint` and `--preset` are omitted. Passing `--checkpoint` skips `presets/default.txt` and leaves attention **dense**; always pass `--spark on` for video and `>= 8 MP` stills.
 - **Stills VAE (`--image-vae auto`):** On `--frames 1` stills, prefers `ostris_h3_image_vae_fp16.safetensors` (cuts 16 px ViT seams at 0 ms extra decode cost), falling back to `minimax_h3_image_vae_fp16.safetensors`, then 3D Video VAE. Video always uses 3D Video VAE with seam-free 2D pixel-feathered tile blending.
 - **Frame grid & size:** Valid `--frames` are `1` (stills) or `17k + 5` (`5`, `22`, `39`, `56`, `73`, `90`, `124`, `141`, `243`, `362`, `481`, `597`; values `> 1` round up). Explicit `WxH` must be positive multiples of 32.
@@ -111,6 +117,28 @@ tela render \
 - Separate audio: `--ref /abs/guide.wav`. Silent guide video: use `--audio generate` or `--audio none`.
 - Opt-in reference-token pruning: add `--ref-tokens codec` and `--lora codecopsd_minimax_h3_ref2va.safetensors:1.0:ref`.
 - Opt-in [DnA](https://arxiv.org/abs/2612.06310) source-KV caching ([project page](https://cornell-vailab.github.io/DnA/)): add `--ref-cache auto` (activates when reusable ref tokens are `>= 35%`, e.g. 1:1 `--ref guide.mp4:0.92mp`), `--ref-cache dna` (`{0}` for `<= 8` steps, `{0, steps/2}` for `> 8` steps), or `--ref-cache dna:0,3`. Stacks with `--spark on` (`1.17×` DiT on 21% ref Crush, `1.45×–1.47×` DiT on 45–46% full-res Ref2VA on RTX 3090).
+- [Viggle Remake](https://huggingface.co/Viggle/Viggle-Remake) 6-step swap & edit: `--preset viggle-remake` sets `remake=on`, `euler`, `cfg=1.0`, 6-step swap knots, `audio=forced`, `megapixels=0.38`, `keyframe-until=0.9`, and `spark=on`. Omit `--pins` for character-sheet swaps, pass `--ref /abs/guide.mp4:0.28mp --size 0.57mp` to cut `0.57 MP` wall time by `27.5%` on RTX 3090 vs a 1:1 guide, or pass `--pins 12,184` for painted keyframes (`--keyframe-until 0.9` releases keyframes at step 4; JSON `/render` fields: `preset`, `remake`, `pins`, `keyframe_until`).
+
+```bash
+# 1a. Viggle Remake character-sheet swap at 0.57 MP with lower-res guide (-27.5% wall time)
+tela render --preset viggle-remake \
+  --checkpoint viggle_remake_swap_pruned_int8_convrot.safetensors --quant dit=int8 \
+  --ref /abs/source.mp4:0.28mp --ref /abs/sheet.png --size 0.57mp --frames 90 --seed 104 \
+  --prompt @/abs/prompt_sheet_swap.txt -o /abs/remake_swap.mp4
+
+# 1b. Viggle Remake pinned keyframe swap (preset sets --keyframe-until 0.9)
+tela render --preset viggle-remake \
+  --checkpoint viggle_remake_swap_pruned_int8_convrot.safetensors --quant dit=int8 \
+  --ref /abs/source.mp4 --ref /abs/ref1.png --ref /abs/ref2.png --pins 12,184 --frames 226 --seed 0 \
+  --prompt @/abs/prompt_pinned.txt -o /abs/remake_pinned.mp4
+
+# 1c. Viggle Remake video editing (viggle_remake_edit + official edit sigma knots)
+tela render --preset viggle-remake \
+  --checkpoint viggle_remake_edit_pruned_int8_convrot.safetensors --quant dit=int8 \
+  --knots 1.0,0.983607,0.96,0.923077,0.857143,0.705882,0.0 \
+  --ref /abs/edit_source.mp4 --ref /abs/edit_ref1.png --ref /abs/edit_ref2.png --pins 12,190 --frames 226 --seed 0 \
+  --prompt @/abs/prompt_edit.txt -o /abs/remake_edit.mp4
+```
 
 ## Task 2: Multi-Ref Compositional Video (`<Picture 1>`, `<Picture 2>`, ...)
 
@@ -319,7 +347,14 @@ tela render \
   --ref /abs/face.png:640x768 --size 3552x4736 --seed 303 \
   --prompt "Candid 35mm direct-flash portrait of the woman from <Picture 1> in Milan."
 
-# 2. Higher-fidelity Blackwell Ref2VA swap with 8-bit MXFP8 activations (dit=nvfp4a8, same 12.83 GB file)
+# 2. Fastest Blackwell Ref2VA swap with NVFP4 DiT + micro-scaled NVFP4 Dense & Spark attention
+tela render \
+  --checkpoint minimax-h3-ref2va-nvfp4.safetensors --quant attn=fp4 --quant vae-video-dec=int8 --spark on \
+  --lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
+  --ref /abs/sheet.png:0.92mp --ref /abs/guide.mp4 --audio forced --seed 1489 \
+  --prompt "Replace the person in <Video 1> with the woman from <Picture 1>, matching motion and lighting."
+
+# 3. Higher-fidelity Blackwell Ref2VA swap with 8-bit MXFP8 activations (dit=nvfp4a8, same 12.83 GB file)
 tela render \
   --checkpoint minimax-h3-ref2va-nvfp4.safetensors --quant dit=nvfp4a8 --quant vae-video-dec=int8 \
   --lora none --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
@@ -357,8 +392,10 @@ tela quantize --format nvfp4 \
 |---|---|---|
 | `--models <dir>` | auto-resolved | Root containing `diffusion_models/`, `text_encoders/`, `vae/`, `loras/` |
 | `--checkpoint <file>`, `--preset <file>` | `presets/default.txt` | Setting either skips `presets/default.txt` (attention becomes dense unless `--spark on`) |
-| `--ref <path[:size]>` | none (repeatable) | Image (`:WxH` or `:Xmp`), video (`:Xmp`), audio (`.wav`/`.mp3`/`.flac`/`.ogg`/`.m4a`); legacy `--guide`, `--guides`, `--sheet` |
+| `--ref <path[:size]>` | none (repeatable) | Image (`:WxH` or `:Xmp`), video (`:Xmp`, e.g. `--ref guide.mp4:0.28mp` cuts `0.57 MP` Viggle Remake wall time by `27.5%`), audio (`.wav`/`.mp3`/`.flac`/`.ogg`/`.m4a`); legacy `--guide`, `--guides`, `--sheet` |
 | `--first-frame <path>`, `--last-frame <path>` | off | FL2VA opening (`0`) and/or closing (`frames - 1`) keyframe images; requires `--frames >= 5`, mutually exclusive with `--ref` images/video; infers canvas when `--size` omitted |
+| `--remake <on\|off>` | `off` (`on` in `viggle-remake`) | Enable [Viggle Remake](https://huggingface.co/Viggle/Viggle-Remake) pipeline (`--preset viggle-remake`); requires explicit `--checkpoint` |
+| `--pins <csv>`, `--keyframe-until <float>` | empty, `0.0` (`0.9` in `viggle-remake`) | Pin `--ref` images to output frame indices (e.g. `12,184`; omit for unpinned sheets); `--keyframe-until` drops pinned keyframes when `sigma < value` |
 | `--prompt <text\|@file>`, `--prompt-neg <text\|@file>` | required, empty | `@file` CLI-only; `--prompt-neg` active when `--cfg > 1.0` |
 | `-o <path>` | `$TELA_OUTPUT_DIR` | Output `.mp4`, `.png`, `.jpg`, `.webp`, or directory |
 | `--crf <0..51>`, `--pix-fmt <fmt>` | `16` (`$TELA_CRF`), `yuv420p` | `.mp4` `libx264` CRF (`0` = lossless) and pixel format (`yuv420p\|yuv444p`) |
@@ -367,7 +404,7 @@ tela quantize --format nvfp4 \
 | `--seed <N>` | `0` | Deterministic RNG seed; `-1` (or CLI `random`) for random |
 | `--audio <mode\|path>` | `forced` (guide) / `generate` | `forced`, `generate`, `none`, or audio file (`none` on stills/H3-Image) |
 | `--sampler`, `--steps`, `--knots`, `--cfg`, `--shift` | `lcm`, schedule, Pika 6-step, `1.0`, `12/3` | Samplers: `lcm\|euler\|piflow` (`piflow` defaults to `pi-H3 1.5`; `--knots` overrides); `--shift V/A` (`6/3` FL2VA) |
-| `--quant <part>=<type>` | `dit=int8` (`w4a8` INT4 ckpt, `nvfp4` NVFP4 ckpt), `vae-video-dec=int8`, `vae-video-enc=int8`, `text=int8` | Repeatable: `dit=bf16\|int8\|w4a4\|w4a8\|nvfp4\|nvfp4a8`, `attn=fp8\|int8`, `attn-dense=f16\|fp8\|int8`, `attn-sparse=fp8\|int8`, `vae-video-enc=int8\|fp16`, `vae-video-dec=int8\|int4\|int8:tile\|int4:tile`, `text=int8\|int4` (`nvfp4`/`nvfp4a8` require `sm_120`/`sm_121`; `w4a4` and `vae-video-dec=int4` rejected on `sm_90+`) |
+| `--quant <part>=<type>` | `dit=int8` (`w4a8` INT4 ckpt, `nvfp4` NVFP4 ckpt), `vae-video-dec=int8`, `vae-video-enc=int8`, `text=int8` | Repeatable: `dit=bf16\|int8\|w4a4\|w4a8\|nvfp4\|nvfp4a8`, `attn=fp4\|fp8\|int8`, `attn-dense=f16\|fp4\|fp8\|int8`, `attn-sparse=fp4\|fp8\|int8`, `vae-video-enc=int8\|fp16`, `vae-video-dec=int8\|int8:bf16\|int4`, `text=int8\|int4` (`int8` uses INT8 self-attention, `int8:bf16` uses BF16 FlashAttention; `nvfp4`, `nvfp4a8`, and `attn*=fp4` require `sm_120`/`sm_121`; `w4a4` and `vae-video-dec=int4` rejected on `sm_90+`) |
 | `--act-scales <path>` | bundled `h3-act-scales.safetensors` | Per-channel activation RMS scales for `tela quantize` (INT4/NVFP4) and auto-calibration |
 | `--lora <spec>` | preset default | Repeatable `file[:strength[:fold\|branch\|ref]]`; auto-folds `pi-H3` DiT overrides in Video VAE mode; `--lora none` clears preset |
 | `--dwd-adapter <path\|off>` | off | LakonLab [`pi-H3 1.5`](https://huggingface.co/Lakonik/pi-H3) 544-tensor adapter (bypasses Video VAE Decoder) |

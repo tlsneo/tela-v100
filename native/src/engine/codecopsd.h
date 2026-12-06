@@ -41,13 +41,14 @@ struct PcrgAssignment {
   std::vector<PcrgTier> tiers;
   std::vector<std::uint8_t> keep_mask;
   std::vector<std::uint8_t> cache_mask;
-  int ph = 0, pw = 0;
   int keep_count = 0, cache_count = 0, prune_count = 0;
 };
 
 std::vector<int> frame_groups(int num_frames);
 
 std::vector<int> sampled_frames(int num_frames, double fps = 24.0, double sample_fps = 2.0);
+
+bool has_codec_gazer();
 
 Gaze codec_gaze(const std::uint8_t* rgb, int t, int h, int w, std::optional<float> video_drop, bool want_vlm = true,
                 const std::filesystem::path& ffmpeg_path = {});

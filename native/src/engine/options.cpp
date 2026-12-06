@@ -1,7 +1,9 @@
 #include "engine/options.h"
 
+#include "core/os.h"
 #include "core/parse.h"
 #include "core/safetensors.h"
+#include "engine/inpaint.h"
 #include "models/h3/dit.h"
 
 #include <algorithm>
@@ -36,12 +38,6 @@ std::vector<std::string_view> split(std::string_view text, char separator) {
   }
 }
 
-std::string_view trim(std::string_view text) {
-  constexpr std::string_view blanks = " \t\r";
-  const std::size_t first = text.find_first_not_of(blanks);
-  return first == std::string_view::npos ? "" : text.substr(first, text.find_last_not_of(blanks) - first + 1);
-}
-
 void set_path(std::filesystem::path& target, std::string_view key, std::string_view value) {
   if (value.empty()) fail(key, value, "is empty");
   target = value;
@@ -53,16 +49,16 @@ bool parse_toggle(std::string_view key, std::string_view value, bool allow_true_
   fail(key, value, "on or off");
 }
 
-float parse_drop(std::string_view key, std::string_view value, std::string_view text,
-                 const char* err = "drop must be in (0, 1)") {
+float parse_drop(std::string_view key, std::string_view value, std::string_view text) {
   const float drop = number<float>(key, value, text);
-  if (!(drop > 0.f && drop < 1.f)) fail(key, value, err);
+  if (!(drop > 0.f && drop < 1.f)) fail(key, value, "drop must be in (0, 1)");
   return drop;
 }
 
 struct ParseState {
   bool has_loras = false;
   bool has_knots = false;
+  bool has_refmods = false;
 };
 
 std::size_t parse_vram_budget_bytes(std::string_view key, std::string_view value) {
@@ -128,7 +124,8 @@ void apply_sampler(Options& options, std::string_view key, std::string_view valu
 void apply_pair(Options& options, std::string_view pair, ParseState& state);
 
 void read_preset(Options& options, std::string_view value, ParseState& state) {
-  std::ifstream file{std::string(value)};
+  const std::filesystem::path resolved = find_preset(value, os::executable_dir());
+  std::ifstream file{resolved.empty() ? std::filesystem::path(value) : resolved};
   if (!file) fail("preset", value, "cannot read the file");
   const bool saved_has_knots = state.has_knots;
   std::string text;
@@ -160,27 +157,37 @@ void apply_quant(Options& options, std::string_view value) {
     else if (type == "nvfp4a8") { options.overrides.weights = linear::Format::nvfp4; options.overrides.linear = linear::Path::w4a8; }
     else fail("quant", value, "dit must be one of bf16 int8 w4a4 w4a8 nvfp4 nvfp4a8");
   } else if (part == "attn") {
-    if (type == "fp8") options.overrides.dense = options.overrides.sparse = attn::Path::mma_fp8;
+    if (type == "fp4") options.overrides.dense = options.overrides.sparse = attn::Path::mma_fp4;
+    else if (type == "fp8") options.overrides.dense = options.overrides.sparse = attn::Path::mma_fp8;
     else if (type == "int8") options.overrides.dense = options.overrides.sparse = attn::Path::mma_int8;
-    else fail("quant", value, "attn must be one of fp8 int8");
+    else fail("quant", value, "attn must be one of fp4 fp8 int8");
   } else if (part == "attn-dense") {
     if (type == "f16") options.overrides.dense = attn::Path::mma_int8_f16;
+    else if (type == "fp4") options.overrides.dense = attn::Path::mma_fp4;
     else if (type == "fp8") options.overrides.dense = attn::Path::mma_fp8;
     else if (type == "int8") options.overrides.dense = attn::Path::mma_int8;
-    else fail("quant", value, "attn-dense must be one of f16 fp8 int8");
+    else fail("quant", value, "attn-dense must be one of f16 fp4 fp8 int8");
   } else if (part == "attn-sparse") {
     if (type == "int8") options.overrides.sparse = attn::Path::mma_int8;
+    else if (type == "fp4") options.overrides.sparse = attn::Path::mma_fp4;
     else if (type == "fp8") options.overrides.sparse = attn::Path::mma_fp8;
-    else fail("quant", value, "attn-sparse must be one of fp8 int8");
+    else fail("quant", value, "attn-sparse must be one of fp4 fp8 int8");
   } else if (part == "vae-video-enc") {
     if (type == "int8" || type == "fp16") options.is_vae_encode_int8 = (type == "int8");
     else fail("quant", value, "vae-video-enc must be one of int8 fp16");
   } else if (part == "vae-video-dec") {
-    if (type == "int4" || type == "int8" || type == "int4:tile" || type == "int8:tile") {
-      options.video_vae_decode = vae_int8_file;
-      options.is_vae_decode_int4 = (type == "int4" || type == "int4:tile");
-      options.is_vae_decode_tileshare = (type == "int4:tile" || type == "int8:tile");
-    } else fail("quant", value, "vae-video-dec must be one of int8 int4 int8:tile int4:tile");
+    if (type == "int8") {
+      options.video_vae_decode = k_vae_int8_file;
+      options.vae_decode_precision = vae::DecodePrecision::int8;
+    } else if (type == "int8:bf16") {
+      options.video_vae_decode = k_vae_int8_file;
+      options.vae_decode_precision = vae::DecodePrecision::int8_bf16;
+    } else if (type == "int4") {
+      options.video_vae_decode = k_vae_int8_file;
+      options.vae_decode_precision = vae::DecodePrecision::int4;
+    } else {
+      fail("quant", value, "vae-video-dec must be one of int8 int8:bf16 int4");
+    }
   } else if (part == "text") {
     if (type == "int8" || type == "int4") options.is_text_int4 = (type == "int4");
     else fail("quant", value, "text must be one of int8 int4");
@@ -242,16 +249,33 @@ void apply_lora(Options& options, std::string_view key, std::string_view value, 
   options.loras.push_back(file);
 }
 
+void apply_refmod(Options& options, std::string_view value, ParseState& state) {
+  const std::string low = ascii_lower(value);
+  if (low == "none" || low == "off") {
+    options.refmods.clear();
+    state.has_refmods = true;
+    return;
+  }
+  const refmod::Spec spec = refmod::parse_spec(value);
+  if (!state.has_refmods) options.refmods.clear();
+  state.has_refmods = true;
+  options.refmods.push_back(spec);
+}
+
 bool apply_model_option(Options& options, std::string_view key, std::string_view value, ParseState& state) {
   if (key == "preset") { read_preset(options, value, state); return true; }
   if (key == "checkpoint") {
     const std::filesystem::path prev = options.checkpoint;
     set_path(options.checkpoint, key, value);
-    if (options.checkpoint != prev && !state.has_knots) options.pack.knots.clear();
+    if (!prev.empty() && options.checkpoint != prev && !state.has_knots) options.pack.knots.clear();
   } else if (key == "models") set_path(options.models, key, value);
   else if (key == "text-encoder") set_path(options.text_encoder, key, value);
   else if (key == "video-vae") { set_path(options.video_vae, key, value); options.has_explicit_video_vae = true; }
-  else if (key == "video-vae-decode") { set_path(options.video_vae_decode, key, value); options.is_vae_decode_int4 = false; }
+  else if (key == "video-vae-decode") {
+    set_path(options.video_vae_decode, key, value);
+    if (options.vae_decode_precision == vae::DecodePrecision::int4)
+      options.vae_decode_precision = vae::DecodePrecision::int8;
+  }
   else if (key == "image-vae") {
     const std::string low = ascii_lower(value);
     if (low == "off" || low == "none" || low == "0" || low == "false") options.image_vae.clear();
@@ -264,6 +288,7 @@ bool apply_model_option(Options& options, std::string_view key, std::string_view
   else if (key == "hessians") set_path(options.hessians, key, value);
   else if (key == "capture-hessians") set_path(options.capture_hessians, key, value);
   else if (key == "lora") apply_lora(options, key, value, state);
+  else if (key == "refmod") apply_refmod(options, value, state);
   else if (key == "dwd-adapter") {
     if (value == "off" || value == "none") options.dwd_adapter.clear();
     else set_path(options.dwd_adapter, key, value);
@@ -351,7 +376,10 @@ bool apply_sampling_option(Options& options, std::string_view key, std::string_v
       options.pack.knots.clear();
     options.pack.shift_video = sv, options.pack.shift_audio = sa;
   } else if (key == "megapixels") { options.pack.megapixels = positive<double>(key, value, value); options.has_explicit_megapixels = true; }
-  else if (key == "guide-megapixels") options.pack.guide_megapixels = positive<double>(key, value, value);
+  else if (key == "guide-megapixels") {
+    options.pack.guide_megapixels = positive<double>(key, value, value);
+    options.pack.has_explicit_guide_megapixels = true;
+  }
   else if (key == "sheet-megapixels") options.pack.sheet_megapixels = positive<double>(key, value, value);
   else if (key == "ref-tokens") apply_ref_tokens(options, key, value);
   else if (key == "ref-mask") {
@@ -365,6 +393,43 @@ bool apply_sampling_option(Options& options, std::string_view key, std::string_v
     else set_path(options.last_frame, key, value);
   } else if (key == "ref-vlm-drop") {
     options.codec_opsd.is_vlm_drop = parse_toggle(key, value);
+  } else if (key == "remake") {
+    options.pack.is_remake = parse_toggle(key, value);
+  } else if (key == "pins") {
+    options.pack.pins.clear();
+    std::string low = ascii_lower(trim(value));
+    if (!low.empty() && low != "none" && low != "off") {
+      std::replace(low.begin(), low.end(), ',', ' ');
+      for (const std::string_view tok : split(low, ' ')) {
+        const std::string_view t = trim(tok);
+        if (t.empty()) continue;
+        const int p = number<int>(key, value, t);
+        if (p < 0) fail(key, value, "pin frame indices must be 0 or more");
+        options.pack.pins.push_back(p);
+      }
+    }
+  } else if (key == "keyframe-until") {
+    const float ku = number<float>(key, value, value);
+    if (!(ku >= 0.f && ku <= 1.f)) fail(key, value, "must be in [0, 1]");
+    options.pack.keyframe_until = ku;
+  } else if (key == "canvas") {
+    const std::string low = ascii_lower(value);
+    if (low == "off" || low == "none") options.canvas.clear();
+    else set_path(options.canvas, key, value);
+  } else if (key == "mask") {
+    options.mask = inpaint::parse_mask_spec(key, value);
+  } else if (key == "denoise") {
+    const float d = number<float>(key, value, value);
+    if (!(d > 0.f && d <= 1.f)) fail(key, value, "must be in (0, 1]");
+    options.pack.denoise = d;
+  } else if (key == "diff-diffusion") {
+    const std::string low = ascii_lower(value);
+    if (low == "auto") options.pack.diff_diffusion = DiffDiffusion::auto_;
+    else if (low == "on" || low == "1" || low == "true") options.pack.diff_diffusion = DiffDiffusion::on;
+    else if (low == "off" || low == "0" || low == "false") options.pack.diff_diffusion = DiffDiffusion::off;
+    else fail(key, value, "wanted auto, on, or off");
+  } else if (key == "facefix") {
+    options.pack.is_facefix = parse_toggle(key, value);
   } else return false;
   return true;
 }
@@ -380,7 +445,7 @@ void apply(Options& options, std::string_view key, std::string_view value, Parse
   if (apply_model_option(options, norm, value, state) ||
       apply_memory_option(options, norm, value) ||
       apply_sampling_option(options, norm, value, state) ||
-      plan::set(options.attention, norm, value))
+      plan::set(options.attention, norm, value, model::block_count))
     return;
   throw std::runtime_error("unknown option '" + norm + "'");
 }
@@ -392,25 +457,32 @@ void apply_pair(Options& options, std::string_view pair, ParseState& state) {
 
 }
 
-std::filesystem::path find_default_preset(const std::filesystem::path& exe_dir) {
+std::filesystem::path find_preset(std::string_view name, const std::filesystem::path& exe_dir) {
   namespace fs = std::filesystem;
+  if (name.empty()) return {};
+  std::error_code ec;
+  const fs::path literal(name);
+  if (fs::is_regular_file(literal, ec)) return fs::weakly_canonical(literal, ec);
+  if (name.find('/') != std::string_view::npos || name.find('\\') != std::string_view::npos) return {};
+  const std::string file = name.ends_with(".txt") ? std::string(name) : std::string(name) + ".txt";
   std::vector<fs::path> candidates;
   if (!exe_dir.empty()) {
-    candidates.push_back(exe_dir / "../presets/default.txt");
-    candidates.push_back(exe_dir / "presets/default.txt");
-    candidates.push_back(exe_dir / "../../presets/default.txt");
-    candidates.push_back(exe_dir / "../../native/presets/default.txt");
+    for (const char* rel : {"../presets", "presets", "../../presets", "../../native/presets"})
+      candidates.push_back(exe_dir / rel / file);
   }
-  candidates.push_back(fs::path("native/presets/default.txt"));
-  candidates.push_back(fs::path("presets/default.txt"));
+  candidates.push_back(fs::path("native/presets") / file);
+  candidates.push_back(fs::path("presets") / file);
 #ifdef H3_ASSETS_DIR
-  candidates.push_back(fs::path(H3_ASSETS_DIR) / "../presets/default.txt");
+  candidates.push_back(fs::path(H3_ASSETS_DIR) / "../presets" / file);
 #endif
   for (const fs::path& p : candidates) {
-    std::error_code ec;
     if (fs::is_regular_file(p, ec)) return fs::weakly_canonical(p, ec);
   }
   return {};
+}
+
+std::filesystem::path find_default_preset(const std::filesystem::path& exe_dir) {
+  return find_preset("default.txt", exe_dir);
 }
 
 std::filesystem::path find_default_checkpoint(const std::filesystem::path& models_dir, bool prefer_nvfp4) {
@@ -448,7 +520,7 @@ std::filesystem::path find_default_image_vae(const std::filesystem::path& models
   if (models_dir.empty()) return {};
   const fs::path dir = models_dir / "vae";
   std::error_code ec;
-  for (const std::string_view name : {ostris_image_vae_file, minimax_image_vae_file}) {
+  for (const std::string_view name : {k_ostris_image_vae_file, k_minimax_image_vae_file}) {
     const fs::path cand = dir / name;
     if (fs::is_regular_file(cand, ec)) return cand;
   }
@@ -487,7 +559,8 @@ void apply_pdd_defaults(Options& options, int pdd_steps, std::span<const float> 
 }
 
 gpu::Profile pick_profile(const gpu::Facts& facts, const Options& options) {
-  if (options.is_vae_decode_int4 && !gpu::supported(linear::Format::int4, linear::Path::base, facts)) {
+  if (options.vae_decode_precision == vae::DecodePrecision::int4 &&
+      !gpu::supported(linear::Format::int4, linear::Path::base, facts)) {
     throw std::runtime_error("vae-video-dec=int4 is unsupported on compute capability " +
                              std::to_string(facts.cc / 10) + "." + std::to_string(facts.cc % 10) +
                              " (s4x4 MMA removed on sm_90+); use --quant vae-video-dec=int8");

@@ -1,6 +1,5 @@
 #include "core/check.h"
 #include "core/math.h"
-#include "core/os.h"
 #include "kernels/attn/common/ptx.cuh"
 #include "kernels/attn/phases.h"
 #include "kernels/attn/spark/buffers.h"
@@ -8,7 +7,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <cstdlib>
 #include <stdexcept>
 
 namespace h3::attn {
@@ -102,14 +100,18 @@ void run_spark_ordered(const Source& src, const SparkArgs& a, const std::int32_t
                        Path path, cudaStream_t stream) {
   const Dims dims = validate(src, a);
   const Buffers b = carve(workspace, dims);
+  if (path == Path::mma_fp4) {
+    run_spark_fp4_120a(src, dims, a.query_permutation, a.key_permutation, order, b, out, k_default_fp4_pv_mode, stream);
+    return;
+  }
   const bool is_fp8_v = (path == Path::mma_fp8) && ptx::device_has_fp8();
   if (src.input == Input::qkv) {
     CUDA_CHECK(cudaMemsetAsync(b.v_scale, 0, std::size_t(dims.heads) * head_dim * sizeof(float), stream));
-    quantize_qkv_fast(src, dims, a.query_permutation, order, b, 0, dims.heads, stream);
-    quantize_and_summarize_kv(src, dims, a.key_permutation, order, b, stream, is_fp8_v, true, 0, dims.heads);
+    quantize_qkv_fast(src, dims, a.query_permutation, order, b, stream);
+    quantize_and_summarize_kv(src, dims, a.key_permutation, order, b, stream, is_fp8_v, true);
   } else {
     quantize(src, dims, a.query_permutation, a.key_permutation, order, b, stream);
-    quantize_and_summarize_kv(src, dims, a.key_permutation, order, b, stream, is_fp8_v, false, 0, dims.heads);
+    quantize_and_summarize_kv(src, dims, a.key_permutation, order, b, stream, is_fp8_v, false);
   }
   route(dims, b, stream);
   run_exact(dims, a.query_permutation, order, b, out, path, stream, is_fp8_v);
@@ -121,12 +123,12 @@ void run_spark_ordered(const Source& src, const SparkArgs& a, const std::int32_t
   run_spark_ordered(src, a, order, workspace, out, path, stream);
 }
 
+void attend(const Source& src, const SparkArgs& a, void* workspace, __nv_bfloat16* out, cudaStream_t stream) {
+  run_spark_ordered(src, a, nullptr, workspace, out, stream);
+}
+
 }
 
 std::size_t spark_bytes(int rows, int heads) { return spark::carve(nullptr, dims_of(rows, heads)).bytes; }
-
-void run_spark(const Source& src, const SparkArgs& a, void* workspace, __nv_bfloat16* out, cudaStream_t stream) {
-  spark::run_spark_ordered(src, a, nullptr, workspace, out, stream);
-}
 
 }

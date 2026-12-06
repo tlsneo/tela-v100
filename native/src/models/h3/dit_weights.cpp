@@ -62,10 +62,24 @@ void upload_linear_stored(const Load& l, const lora::Linear& linear, Format stor
   if (dst.scale) upload_raw(dst.scale, res.file->at(res.name + "_scale"));
 }
 
+}
+
 linear::Weight load_linear(const Load& l, const lora::Linear& linear, Format target) {
   const Format stored = check_linear(l, linear);
   const bool is_patched = lora::factor_bytes(l.stack, lora::Apply::fold, linear.key) > 0;
   const bool is_copy = !is_patched && stored == target;
+  if (l.block_host_direct && is_copy && target == Format::bf16 && l.checkpoint_owner &&
+      os::MappedFile::prefers_file_backed_tail()) {
+    const ResolvedTensor res = resolve_tensor(l, strip_diffusion_prefix(linear.key) + ".weight", false);
+    const TensorView& codes = res.file->at(res.name);
+    if (res.file == l.checkpoint_owner.get() && !res.swap_row_halves && codes.dtype == Dtype::bf16) {
+      const ByteSource src = res.file->slice(codes);
+      if (src.file) {
+        void* va = l.alloc(codes.bytes, 256, {l.checkpoint_owner, src.file}, src.offset_bytes);
+        return wrap_weight(va, target, linear.rows, linear.cols);
+      }
+    }
+  }
   linear::Weight in = wrap_weight(is_copy ? l.alloc(linear::weight_bytes(stored, linear.rows, linear.cols)) : l.stage,
                                   stored, linear.rows, linear.cols);
   upload_linear_stored(l, linear, stored, in);
@@ -78,6 +92,8 @@ linear::Weight load_linear(const Load& l, const lora::Linear& linear, Format tar
                           out, l.stream);
   return out;
 }
+
+namespace {
 
 void load_refiner_pinned(Model& model, const Load& l, const std::vector<lora::Linear>& linears,
                          std::size_t& refiner_idx, void* out_stage) {
@@ -105,6 +121,7 @@ void load_refiner_pinned(Model& model, const Load& l, const std::vector<lora::Li
     return dst;
   };
 
+  std::vector<bf16> host_tmp;
   for (int i = 0; i < refiner_block_count; ++i) {
     const std::string at = "token_refiner.blocks." + std::to_string(i) + ".";
     RefinerBlock& block = model.weights.refiner[i];
@@ -114,28 +131,12 @@ void load_refiner_pinned(Model& model, const Load& l, const std::vector<lora::Li
     block.k_norm = copy_tensor_to_host(at + "attn.k_norm.weight", {head_dim});
     for (linear::Weight* weight : {&block.qkv, &block.out, &block.fc1, &block.fc2}) {
       const lora::Linear& lin = linears[refiner_idx++];
-      const Format stored = check_linear(l, lin);
-      const std::string rel = strip_diffusion_prefix(lin.key);
-      const bool is_patched = lora::factor_bytes(l.stack, lora::Apply::fold, lin.key) > 0;
-      const std::size_t bytes = linear::weight_bytes(Format::bf16, lin.rows, lin.cols);
-      std::byte* dst = alloc_host(bytes);
-      if (!is_patched && stored == Format::bf16) {
-        const ResolvedTensor res = resolve_tensor(l, rel + ".weight");
-        const TensorView& codes = res.file->at(res.name);
-        if (codes.dtype == Dtype::bf16 && !res.swap_row_halves) {
-          host_batch.push_back({dst, res.file->slice(codes)});
-        } else {
-          auto* out_bf16 = reinterpret_cast<bf16*>(dst);
-          read_into(*res.file, res.name, out_bf16, std::size_t(lin.rows) * lin.cols);
-          if (res.swap_row_halves) swap_row_halves(out_bf16, lin.rows, std::size_t(lin.cols));
-        }
-      } else {
-        load_folded_fp32(l, lin);
-        const linear::Weight dev_out = wrap_weight(out_stage, Format::bf16, lin.rows, lin.cols);
-        linear::quantize_weight(Format::bf16, l.values,
-                                is_patched ? std::optional<std::uint64_t>(lora::seed_of(lin.key)) : std::nullopt,
-                                dev_out, l.stream);
-        CUDA_CHECK(cudaMemcpyAsync(dst, dev_out.codes, bytes, cudaMemcpyDeviceToHost, l.stream));
+      std::byte* dst = alloc_host(linear::weight_bytes(Format::bf16, lin.rows, lin.cols));
+      const Bf16Materialized m = materialize_bf16_linear(l, lin, out_stage, reinterpret_cast<bf16*>(dst), host_tmp);
+      if (m.kind == Bf16Source::raw_host) {
+        host_batch.push_back({dst, m.raw});
+      } else if (m.kind == Bf16Source::dev_stage) {
+        CUDA_CHECK(cudaMemcpyAsync(dst, m.dev_codes, m.bytes, cudaMemcpyDeviceToHost, l.stream));
         gpu::sync_download(l.stream);
       }
       *weight = wrap_weight(dst, Format::bf16, lin.rows, lin.cols);
@@ -378,6 +379,35 @@ void load_folded_fp32(const Load& l, const lora::Linear& linear) {
   if (!factors.empty()) lora::fold(l.values, linear.rows, linear.cols, factors, l.stream);
 }
 
+Bf16Materialized materialize_bf16_linear(const Load& l, const lora::Linear& lin, void* d_out,
+                                         __nv_bfloat16* host_dst, std::vector<__nv_bfloat16>& host_tmp) {
+  const Format stored = check_linear(l, lin);
+  const std::string rel = strip_diffusion_prefix(lin.key);
+  const bool is_patched = lora::factor_bytes(l.stack, lora::Apply::fold, lin.key) > 0;
+  const std::size_t count = std::size_t(lin.rows) * lin.cols;
+  const std::size_t bytes = count * sizeof(__nv_bfloat16);
+  if (!is_patched && stored == Format::bf16) {
+    const ResolvedTensor res = resolve_tensor(l, rel + ".weight");
+    const TensorView& v = res.file->at(res.name);
+    if (v.dtype == Dtype::bf16 && !res.swap_row_halves)
+      return {Bf16Source::raw_host, res.file->slice(v), nullptr, bytes};
+    __nv_bfloat16* dst = host_dst;
+    if (!dst) {
+      host_tmp.resize(count);
+      dst = host_tmp.data();
+    }
+    read_into(*res.file, res.name, dst, count);
+    if (res.swap_row_halves) swap_row_halves(dst, lin.rows, std::size_t(lin.cols));
+    return {Bf16Source::host_buf, {}, nullptr, bytes};
+  }
+  load_folded_fp32(l, lin);
+  const linear::Weight dev_out = wrap_weight(d_out, Format::bf16, lin.rows, lin.cols);
+  linear::quantize_weight(Format::bf16, l.values,
+                          is_patched ? std::optional<std::uint64_t>(lora::seed_of(lin.key)) : std::nullopt,
+                          dev_out, l.stream);
+  return {Bf16Source::dev_stage, {}, dev_out.codes, bytes};
+}
+
 std::size_t block_header_bytes() {
   std::size_t off = 0;
   auto add = [&](std::size_t b) { off = round_up(off, std::size_t(256)) + b; };
@@ -526,29 +556,6 @@ PddSpan pdd_span(std::span<const float> grid, int pdd_steps, float sigma, float 
   return {start, stop};
 }
 
-void blend_pdd_head(std::span<const float> raw, std::size_t stride, std::span<const float> grid,
-                    int start, int stop, float* out) {
-  if (start < 0 || stop <= start || stride == 0 || std::size_t(stop) * stride > raw.size() ||
-      std::size_t(stop) >= grid.size())
-    throw std::runtime_error("blend_pdd_head: invalid span or buffer size");
-  std::vector<float> weights(static_cast<std::size_t>(stop - start));
-  float dt_sum = 0.f;
-  for (int k = start; k < stop; ++k) {
-    const float dt = grid[k] - grid[k + 1];
-    weights[std::size_t(k - start)] = dt;
-    dt_sum += dt;
-  }
-  if (!(dt_sum > 0.f)) throw std::runtime_error("blend_pdd_head: non-positive dt span");
-  for (float& w : weights) w /= dt_sum;
-  const int first = std::max(start, 1);
-  for (std::size_t i = 0; i < stride; ++i) {
-    float acc = raw[i];
-    for (int k = first; k < stop; ++k)
-      acc += weights[std::size_t(k - start)] * raw[std::size_t(k) * stride + i];
-    out[i] = acc;
-  }
-}
-
 namespace {
 
 struct ResidencyPlan {
@@ -588,7 +595,6 @@ void validate_quantized_checkpoint(const std::filesystem::path& checkpoint, cons
   std::string fold_name;
   for (const lora::File& lf : stack.files)
     if (lf.apply == lora::Apply::fold) { fold_name = lf.path.filename().string(); break; }
-  if (fold_name.empty() && !w4a4.fold_loras.empty()) fold_name = w4a4.fold_loras[0].path.filename().string();
   const char* kind_name = self_contained_nvfp4 ? "NVFP4" : "W4A4";
   if (!fold_name.empty()) {
     throw std::runtime_error(
@@ -610,16 +616,9 @@ void load_non_block_weights(const Safetensors& file, const detail::Load& l, Weig
   w.curve_table = detail::upload<float>(l, "adaln_t_table", {curve_rows, curve_dim});
   w.inv_freq = detail::upload<float>(l, "rope.inv_freq", {rope_freqs});
   w.has_audio = detail::has_tensor(l, "audio_patch_proj.weight");
-  {
-    const auto cfg_it = file.metadata().find("config");
-    const std::string_view cfg_json = (cfg_it != file.metadata().end()) ? std::string_view(cfg_it->second) : std::string_view{};
-    const detail::ResolvedTensor vh_res = detail::resolve_tensor(l, "final_layer.video_out.weight", false);
-    const TensorView& vh_v = vh_res.file->at(vh_res.name);
-    const std::int64_t vh_rows = vh_v.shape.size() == 2 ? vh_v.shape[0] : 0;
-    const PddConfig pdd = parse_pdd_config(cfg_json, vh_rows);
-    w.pdd_steps = pdd.steps;
-    w.pdd_sigmas = pdd.sigmas;
-  }
+  const PddConfig pdd = detail::detect_pdd_config(file, l);
+  w.pdd_steps = pdd.steps;
+  w.pdd_sigmas = pdd.sigmas;
   w.video_patch = detail::upload<bf16>(l, "video_patch_proj.weight", {hidden, video_in});
   w.video_patch_bias = detail::upload<float>(l, "video_patch_proj.bias", {hidden});
   if (w.has_audio) {
@@ -637,22 +636,22 @@ void load_non_block_weights(const Safetensors& file, const detail::Load& l, Weig
     const std::size_t total_w = std::size_t(w.pdd_steps) * one_w, total_b = std::size_t(w.pdd_steps) * one_b;
     const detail::ResolvedTensor rw = detail::resolve_tensor(l, "final_layer.video_out.weight");
     expect_float(*rw.file, rw.name, {std::int64_t(w.pdd_steps) * video_in, hidden});
-    w.video_head_raw_w.resize(total_w);
-    read_into(*rw.file, rw.name, w.video_head_raw_w.data(), total_w);
+    std::vector<float> video_head_raw_w(total_w);
+    read_into(*rw.file, rw.name, video_head_raw_w.data(), total_w);
     const detail::ResolvedTensor rb = detail::resolve_tensor(l, "final_layer.video_out.bias");
     expect_float(*rb.file, rb.name, {std::int64_t(w.pdd_steps) * video_in});
-    w.video_head_raw_b.resize(total_b);
-    read_into(*rb.file, rb.name, w.video_head_raw_b.data(), total_b);
+    std::vector<float> video_head_raw_b(total_b);
+    read_into(*rb.file, rb.name, video_head_raw_b.data(), total_b);
 
     std::vector<bf16> bank_w(total_w);
     std::vector<float> bank_b(total_b);
     for (int k = 0; k < w.pdd_steps; ++k) {
       for (std::size_t i = 0; i < one_w; ++i) {
-        const float val = k == 0 ? w.video_head_raw_w[i] : (w.video_head_raw_w[i] + w.video_head_raw_w[std::size_t(k) * one_w + i]);
+        const float val = k == 0 ? video_head_raw_w[i] : (video_head_raw_w[i] + video_head_raw_w[std::size_t(k) * one_w + i]);
         bank_w[std::size_t(k) * one_w + i] = __float2bfloat16_rn(val);
       }
       for (std::size_t i = 0; i < one_b; ++i)
-        bank_b[std::size_t(k) * one_b + i] = k == 0 ? w.video_head_raw_b[i] : (w.video_head_raw_b[i] + w.video_head_raw_b[std::size_t(k) * one_b + i]);
+        bank_b[std::size_t(k) * one_b + i] = k == 0 ? video_head_raw_b[i] : (video_head_raw_b[i] + video_head_raw_b[std::size_t(k) * one_b + i]);
     }
     void* dev_w = l.alloc(total_w * sizeof(bf16));
     void* dev_b = l.alloc(total_b * sizeof(float));
@@ -755,14 +754,14 @@ void stream_dit_blocks(Model& model, detail::Load& l, Heap& scratch, const std::
     model.stream_pieces.slot_bytes = round_up(max_blk, std::size_t(256));
     model.stream_pieces.copies.reserve(block_count - resident);
     for (int i = resident; i < block_count; ++i)
-      model.stream_pieces.copies.push_back({Copy{.host = model.heap.host_at(w.block_offset[i]), .offset = 0, .bytes = w.block_bytes[i]}});
+      model.stream_pieces.copies.push_back(model.heap.host_copies(w.block_offset[i], w.block_bytes[i]));
   }
   if (plan.offload_refiner || resident < block_count) {
     log("dit_load",
-        std::format("budget_mib={:.0f} refiner={} resident={}/{} heap_mapped_mib={:.1f} heap_used_mib={:.1f}",
+        std::format("budget_mib={:.0f} refiner={} resident={}/{} heap_mapped_mib={:.1f} heap_used_mib={:.1f} checkpoint_tail_bytes={}",
                     double(plan.effective_budget_bytes) / (1024.0 * 1024.0), plan.offload_refiner ? "pinned" : "gpu",
                     resident, block_count, double(model.heap.mapped()) / (1024.0 * 1024.0),
-                    double(model.heap.used()) / (1024.0 * 1024.0)));
+                    double(model.heap.used()) / (1024.0 * 1024.0), model.heap.borrowed_bytes()));
   }
 }
 
@@ -774,7 +773,8 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
   using linear::Format;
 
   const auto t_load_start = std::chrono::steady_clock::now();
-  const Safetensors file(checkpoint);
+  auto owner = std::make_shared<Safetensors>(checkpoint);
+  const Safetensors& file = *owner;
   const bool self_contained_w4a4 = is_self_contained_w4a4(file);
   const bool self_contained_nvfp4 = is_self_contained_nvfp4(file);
   validate_quantized_checkpoint(checkpoint, file, model, stack, w4a4, self_contained_w4a4, self_contained_nvfp4);
@@ -784,6 +784,8 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
   detail::Load l =
       detail::make_load(checkpoint, file, stack, model.heap, stream, w4a4.adapter_overlay, overlay_owner, &uploader);
   if (model.graph_cache) model.graph_cache->clear();
+  l.checkpoint_owner = std::move(owner);
+  model.stream_pieces = {};
   model.heap.reset();
   model.refiner_pinned.reset();
   model.vram_budget = w4a4.vram_budget;

@@ -59,8 +59,7 @@ WarmShapeKey make_warm_shape_key(const Model& model, int rows) {
   return {rows, b.qkv_chunk, b.swiglu_chunk, p.weights, p.linear, p.dense, p.sparse};
 }
 
-GraphKey make_graph_key(const Model& model, const layout::Layout& layout, bool has_lagged, bool is_dense,
-                        cudaStream_t stream) {
+GraphKey make_graph_key(const Model& model, const layout::Layout& layout, bool has_lagged, cudaStream_t stream) {
   const Buffers& b = model.buffers;
   const gpu::Precision& p = model.profile.precision;
   return {
@@ -71,7 +70,6 @@ GraphKey make_graph_key(const Model& model, const layout::Layout& layout, bool h
       .range_count = b.range_count,
       .cfg_branch = b.qkv_cfg_branch,
       .has_lagged = has_lagged,
-      .is_dense = is_dense,
       .weights = p.weights,
       .linear = p.linear,
       .dense = p.dense,
@@ -92,6 +90,7 @@ GraphKey make_graph_key(const Model& model, const layout::Layout& layout, bool h
       .plan_state_ptr = reinterpret_cast<std::uintptr_t>(b.plan_state),
       .step_curve_ptr = reinterpret_cast<std::uintptr_t>(b.step_curve),
       .step_ranges_ptr = reinterpret_cast<std::uintptr_t>(b.step_ranges),
+      .step_row_mod_ptr = reinterpret_cast<std::uintptr_t>(b.row_mod ? b.step_row_mod : nullptr),
       .qkv_stats_ptr = reinterpret_cast<std::uintptr_t>(b.qkv_stats),
       .qkv_v_peak_next_ptr = reinterpret_cast<std::uintptr_t>(b.qkv_v_peak_next),
       .weights_hash = hash_weights(model),
@@ -103,6 +102,10 @@ void stage_step_tables(const Buffers& b, int step, cudaStream_t stream) {
                              std::size_t(b.timesteps) * curve_dim * sizeof(float), cudaMemcpyDeviceToDevice, stream));
   CUDA_CHECK(cudaMemcpyAsync(b.step_ranges, b.ranges + std::size_t(step) * b.range_count,
                              std::size_t(b.range_count) * sizeof(norm::Range), cudaMemcpyDeviceToDevice, stream));
+  if (b.row_mod && b.step_row_mod && b.row_mod_stride > 0) {
+    CUDA_CHECK(cudaMemcpyAsync(b.step_row_mod, b.row_mod + std::size_t(step) * b.row_mod_stride,
+                               std::size_t(b.row_mod_stride) * sizeof(std::int32_t), cudaMemcpyDeviceToDevice, stream));
+  }
 }
 
 GraphPerfSnapshot take_perf_snapshot() {
@@ -170,15 +173,16 @@ GraphGate check_graph_gate(const Model& model, const Request& request, int step,
   if (model.hessian_capture != nullptr) return {false, "hessian_capture"};
   if (stream == nullptr) return {false, "default_stream"};
   if (model.resident_blocks < block_count) return {false, "streamed_blocks"};
+  if (request.layout_no_kf.rows > 0) return {false, "dynamic_layout"};
 
   const layout::Layout& layout = request.layout;
-  if (((plan::reuse_max_blocks(attention) > 0 && step >= attention.reuse_anchor) ||
+  if (((plan::reuse_max_blocks(attention, block_count) > 0 && step >= attention.reuse_anchor) ||
        plan::ref_cache_active(attention, layout)) &&
       plan::reusable_begin(layout) < layout.rows) {
     return {false, "reuse_cache"};
   }
 
-  const plan::Position at0{.step = step, .steps = steps, .block = 0, .layout = &layout};
+  const plan::Position at0{.step = step, .steps = steps, .block = 0, .blocks = block_count, .layout = &layout};
   if (!plan::is_dense_step(attention, at0)) return {false, "spark_reblock"};
 
   const int ref_begin = layout.ref_video_begin;
@@ -187,7 +191,7 @@ GraphGate check_graph_gate(const Model& model, const Request& request, int step,
 
   const Buffers& b = model.buffers;
   if (b.step_curve == nullptr || b.step_ranges == nullptr || b.timesteps <= 0 || b.range_count <= 0 ||
-      b.range_count > b.step_ranges_cap) {
+      b.range_count > b.step_ranges_cap || (b.row_mod != nullptr && b.step_row_mod == nullptr)) {
     return {false, "no_staging"};
   }
 
@@ -221,7 +225,7 @@ void dispatch_dit_blocks(Model& model, const Request& request, int step, int ste
     return;
   }
 
-  const GraphKey key = make_graph_key(model, layout, has_lagged, true, stream);
+  const GraphKey key = make_graph_key(model, layout, has_lagged, stream);
   const bool cached = cache.contains(key);
   if (!cached) {
     if (!cache.is_warmed(shape)) {

@@ -3,6 +3,7 @@
 #include "core/bump.h"
 #include "core/check.h"
 #include "core/math.h"
+#include "core/os.h"
 #include "core/safetensors.h"
 #include "kernels/linear/blas.h"
 
@@ -149,18 +150,6 @@ void launch_gram_gemm(const __nv_bfloat16* x_dev, float* gram_dev, int dim, int 
                      stream);
 }
 
-std::vector<std::string> default_group_names(int group_count) {
-  if (group_count == 2) return {"video", "audio"};
-  std::vector<std::string> names;
-  names.reserve(std::size_t(std::max(group_count, 0)));
-  for (int g = 0; g < group_count; ++g) names.push_back(std::format("group_{}", g));
-  return names;
-}
-
-}
-
-bool is_audio_kind(layout::Kind kind) {
-  return kind == layout::Kind::audio || kind == layout::Kind::cond_audio || kind == layout::Kind::ref_audio;
 }
 
 std::size_t upper_tri_elems(int dim) { return (std::size_t(dim) * (std::size_t(dim) + 1)) / 2; }
@@ -231,26 +220,17 @@ std::vector<__nv_bfloat16> build_av_act_scales(std::span<const double> diag_v, s
 
 Capture::Capture(const CaptureConfig& cfg) : cfg_(cfg) { init(); }
 
-Capture::Capture(const std::filesystem::path& out_dir, std::vector<LayerSpec> layers, int max_dim, int group_count,
-                 int reservoir_tokens)
-    : cfg_{.out_dir = out_dir,
-           .layers = std::move(layers),
-           .reservoir_tokens = reservoir_tokens,
-           .group_names = default_group_names(group_count),
-           .max_dim = max_dim} {
-  init();
-}
-
 void Capture::init() {
   if (cfg_.layers.empty()) throw std::invalid_argument("hessian::Capture: empty layer list");
   if (cfg_.out_dir.empty()) throw std::invalid_argument("hessian::Capture: empty out_dir");
   if (cfg_.group_names.empty()) throw std::invalid_argument("hessian::Capture: empty group_names");
 
-  const int dim_limit = cfg_.max_dim > 0 ? cfg_.max_dim : k_max_dim;
+  if (cfg_.max_dim < 0) throw std::invalid_argument("hessian::Capture: negative max_dim");
   int max_block = 0;
   max_dim_ = cfg_.max_dim;
   for (const auto& l : cfg_.layers) {
-    if (l.dim <= 0 || l.dim > dim_limit) throw std::invalid_argument("hessian::Capture: dim out of bounds");
+    if (l.dim <= 0 || (cfg_.max_dim > 0 && l.dim > cfg_.max_dim))
+      throw std::invalid_argument("hessian::Capture: dim out of bounds");
     if (l.block < 0) throw std::invalid_argument("hessian::Capture: negative block index");
     max_dim_ = std::max(max_dim_, l.dim);
     max_block = std::max(max_block, l.block);
@@ -328,13 +308,12 @@ void Capture::ensure_block_file(int group_idx, int block) {
   std::error_code ec;
   const std::uint64_t expected = block_total_bytes_[block];
   if (std::filesystem::exists(p, ec) && std::filesystem::file_size(p, ec) == expected) return;
-  std::ofstream f(p, std::ios::binary | std::ios::trunc);
+  std::FILE* f = os::open_file_write(p);
   if (!f) throw std::runtime_error("hessian::Capture: cannot create " + p.string());
+  if (std::fclose(f) != 0) throw std::runtime_error("hessian::Capture: cannot close " + p.string());
   if (expected > 0) {
-    f.seekp(static_cast<std::streamoff>(expected - 1), std::ios::beg);
-    const char zero = 0;
-    f.write(&zero, 1);
-    if (!f) throw std::runtime_error("hessian::Capture: cannot size " + p.string());
+    std::filesystem::resize_file(p, expected, ec);
+    if (ec) throw std::runtime_error("hessian::Capture: cannot size " + p.string() + ": " + ec.message());
   }
 }
 
@@ -475,28 +454,6 @@ void Capture::record_spans(int layer_idx, const __nv_bfloat16* x_dev, int rows, 
   if (any_recorded) sample_reservoir(layer_idx, x_dev, rows, stream);
 }
 
-void Capture::record_group(int layer_idx, int group_idx, const __nv_bfloat16* x_dev, int rows, cudaStream_t stream) {
-  if (group_idx < 0 || group_idx >= group_count()) return;
-  const GroupSpan span{0, rows, group_idx};
-  record_spans(layer_idx, x_dev, rows, 0, std::span<const GroupSpan>(&span, 1), stream);
-}
-
-void Capture::record(int layer_idx, const __nv_bfloat16* x_dev, int rows, int row_offset, const layout::Layout& layout,
-                     cudaStream_t stream) {
-  std::vector<GroupSpan> spans;
-  spans.reserve(layout.segments.size());
-  for (const auto& seg : layout.segments) {
-    const int sb = seg.begin < int(layout.engine_row.size()) ? layout.engine_row[seg.begin] : seg.begin;
-    const int se = sb + (seg.end - seg.begin);
-    spans.push_back({sb, se, is_audio_kind(seg.kind) ? int(Modality::audio) : int(Modality::video)});
-  }
-  record_spans(layer_idx, x_dev, rows, row_offset, spans, stream);
-}
-
-void Capture::record_rows(int layer_idx, Modality mod, const __nv_bfloat16* x_dev, int rows, cudaStream_t stream) {
-  record_group(layer_idx, int(mod), x_dev, rows, stream);
-}
-
 void Capture::finalize_group(int group_idx) {
   bool any_tokens = false;
   int max_block = -1;
@@ -589,9 +546,12 @@ void Capture::finalize_group(int group_idx) {
 
   const std::filesystem::path gdir = cfg_.out_dir / cfg_.group_names[group_idx];
   {
-    std::ofstream mf(gdir / "manifest.json");
-    if (!mf) throw std::runtime_error("hessian::Capture::finalize: cannot write manifest.json");
-    mf << manifest.dump(2) << '\n';
+    const std::filesystem::path mp = gdir / "manifest.json";
+    const std::string body = manifest.dump(2) + '\n';
+    std::FILE* mf = os::open_file_write(mp);
+    const bool ok = mf != nullptr && std::fwrite(body.data(), 1, body.size(), mf) == body.size();
+    const bool closed = mf == nullptr || std::fclose(mf) == 0;
+    if (!ok || !closed) throw std::runtime_error("hessian::Capture::finalize: cannot write manifest.json");
   }
 
   for (const auto& [name, vec] : rms_storage) {

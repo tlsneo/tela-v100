@@ -10,13 +10,17 @@
 #include <type_traits>
 
 #include "core/check.h"
-#include "core/cuda_raii.h"
 #include "core/math.h"
 #include "core/os.h"
 #include "core/pinned_uploader.h"
 
 namespace h3 {
 namespace {
+
+template <class T>
+void reserve_one(std::vector<T>& table) {
+  if (table.size() == table.capacity()) table.reserve(std::max<std::size_t>(1, 2 * table.size()));
+}
 
 constexpr std::size_t k_restore_uploader_min_bytes = std::size_t(64) << 20;
 
@@ -95,26 +99,27 @@ CUmemGenericAllocationHandle map_pages(std::uintptr_t address, std::size_t size,
   return handle;
 }
 
-void unmap_pages_nothrow(std::uintptr_t base, std::vector<unsigned long long>& handles,
-                         const std::vector<std::size_t>& sizes) noexcept {
-  if (handles.empty()) return;
-  const Driver& cu = driver();
-  (void)cudaDeviceSynchronize();  // perf-lint-ok: cold VMM teardown before cuMemUnmap
-  std::size_t at = 0;
-  for (std::size_t i = 0; i < handles.size(); ++i) {
-    cu.mem_unmap(CUdeviceptr(base + at), sizes[i]);
-    cu.mem_release(CUmemGenericAllocationHandle(handles[i]));
-    at += sizes[i];
-  }
-  handles.clear();
-}
-
 }
 
 Heap::~Heap() noexcept {
-  unmap_pages_nothrow(base_, handles_, sizes_);
+  if (!handles_.empty()) {
+    (void)cudaDeviceSynchronize();  // perf-lint-ok: cold VMM teardown before cuMemUnmap
+    unmap_range(0, 0);
+  }
   host_.reset();
   if (base_ != 0) driver().mem_address_free(CUdeviceptr(base_), reserved_);
+}
+
+void Heap::unmap_range(std::size_t from_chunk, std::size_t from_offset) noexcept {
+  if (from_chunk >= handles_.size()) return;
+  const Driver& cu = driver();
+  std::size_t at = from_offset;
+  for (std::size_t i = from_chunk; i < handles_.size(); ++i) {
+    cu.mem_unmap(CUdeviceptr(base_ + at), sizes_[i]);
+    cu.mem_release(CUmemGenericAllocationHandle(handles_[i]));
+    at += sizes_[i];
+  }
+  handles_.resize(from_chunk);
 }
 
 void Heap::ensure_reserved() {
@@ -126,14 +131,17 @@ void Heap::ensure_reserved() {
   std::size_t free = 0, total = 0;
   CUDA_CHECK(cudaMemGetInfo(&free, &total));
 
-  constexpr std::size_t min_va = std::size_t(48) << 30;
-  reserved_ = round_up(std::max(total, min_va), granularity_);
+  reserved_ = round_up(total + os::host_mem_info().total_bytes, granularity_);
   CUdeviceptr address = 0;
   check_driver(cu.mem_address_reserve(&address, reserved_, granularity_, 0, 0), "address reserve");
   base_ = std::uintptr_t(address);
 }
 
 void Heap::apply_pin_tail(std::size_t from_bytes, std::size_t end) {
+  if (!borrowed_.empty() && borrowed_.back().offset + borrowed_.back().bytes > from_bytes) {
+    unpin_shadow();
+    return;
+  }
   const bool ok = host_->pin(from_bytes, end - from_bytes, 0, "heap_host_pageable");
   host_pin_from_ = from_bytes;
   host_pin_end_ = end;
@@ -141,40 +149,55 @@ void Heap::apply_pin_tail(std::size_t from_bytes, std::size_t end) {
 }
 
 void Heap::unpin_host() noexcept {
+  if (uploader_) uploader_->release_staging();
+  unpin_shadow();
+}
+
+void Heap::unpin_shadow() noexcept {
   if (host_) host_->unpin();
   host_pin_from_ = k_no_tail;
   host_pin_end_ = 0;
   host_pin_failed_span_ = k_no_tail;
 }
 
-void Heap::ensure_host(std::size_t bytes, std::size_t pin_from_bytes) {
+void Heap::ensure_host(std::size_t bytes, std::size_t pin_from_bytes,
+                       std::size_t commit_from, std::size_t commit_bytes) {
+  std::unique_ptr<Pinned> replacement;
   if (!host_ || bytes > host_->size()) {
-    auto next = Pinned::reserved(bytes);
+    replacement = Pinned::reserved(bytes);
     if (host_) {
-      if (host_valid_ && used_ > 0) {
-        next->commit(0, used_);
-        std::memcpy(next->data(), host_->data(), used_);
-      } else if (tail_start_ < used_) {
-        next->commit(tail_start_, used_ - tail_start_);
-        std::memcpy(next->data() + tail_start_, host_->data() + tail_start_, used_ - tail_start_);
+      const std::size_t from = host_valid_ ? 0 : std::min(tail_start_, used_);
+      for (const Copy& copy : sources(from, used_ - from)) {
+        if (copy.file) continue;
+        replacement->commit(from + copy.offset, copy.bytes);
+        std::memcpy(replacement->data() + from + copy.offset, copy.host, copy.bytes);
       }
     }
-    host_ = std::move(next);
-    unpin_host();
   }
-  host_reserved_ = std::max(host_reserved_, bytes);
-  if (pin_from_bytes == k_no_tail) return;
-  const std::size_t target_end = std::max(used_, host_reserved_);
-  if (pin_from_bytes >= target_end) {
-    unpin_host();
-    return;
+  (replacement ? replacement : host_)->commit(commit_from, commit_bytes);
+  const bool replacing = bool(replacement);
+  if (replacing) {
+    unpin_shadow();
+    host_.swap(replacement);
   }
-  if (host_pin_from_ == pin_from_bytes &&
-      (host_pin_end_ >= target_end ||
-       (!host_->is_pinned() && target_end - pin_from_bytes >= host_pin_failed_span_))) {
-    return;
+
+  const std::size_t reserved = std::max(host_reserved_, bytes);
+  const std::size_t end = std::max(used_, reserved);
+  if (pin_from_bytes != k_no_tail) {
+    if (pin_from_bytes >= end) {
+      unpin_shadow();
+    } else if (host_pin_from_ != pin_from_bytes ||
+               (host_pin_end_ < end && (host_->is_pinned() || end - pin_from_bytes < host_pin_failed_span_))) {
+      try {
+        apply_pin_tail(pin_from_bytes, end);
+      } catch (...) {
+        unpin_shadow();
+        if (replacing) host_.swap(replacement);
+        throw;
+      }
+    }
   }
-  apply_pin_tail(pin_from_bytes, target_end);
+  host_reserved_ = reserved;
 }
 
 void Heap::reserve_host(std::size_t bytes, std::size_t pin_from_bytes) {
@@ -185,12 +208,12 @@ void Heap::reserve_host(std::size_t bytes, std::size_t pin_from_bytes) {
 void Heap::pin_host_tail(std::size_t from_bytes) {
   host_defer_pin_ = false;
   if (!host_) {
-    unpin_host();
+    unpin_shadow();
     return;
   }
   const std::size_t end = used_ > 0 ? used_ : host_reserved_;
   if (from_bytes >= end) {
-    unpin_host();
+    unpin_shadow();
     return;
   }
   if (host_->is_pinned() && host_pin_from_ == from_bytes && host_pin_end_ >= end &&
@@ -203,7 +226,7 @@ void Heap::pin_host_tail(std::size_t from_bytes) {
 
 void* Heap::alloc(std::size_t bytes, std::size_t align) {
   if (bytes == 0) throw std::invalid_argument("Heap: allocation must be nonzero");
-  if (align == 0 || (align & (align - 1)) != 0) throw std::invalid_argument("Heap: alignment must be a power of two");
+  if (!is_pow2(align)) throw std::invalid_argument("Heap: alignment must be a power of two");
   if (is_parked_ || handles_.size() < sizes_.size() || tail_start_ != k_no_tail)
     throw std::logic_error("Heap: alloc while parked or partially unmapped");
   ensure_reserved();
@@ -222,20 +245,37 @@ void* Heap::alloc(std::size_t bytes, std::size_t align) {
   return reinterpret_cast<void*>(base_ + offset);
 }
 
-void* Heap::alloc_unmapped(std::size_t bytes, std::size_t align) {
+void* Heap::alloc_unmapped(std::size_t bytes, std::size_t align, std::shared_ptr<const os::MappedFile> file,
+                           std::size_t file_offset) {
   if (bytes == 0) throw std::invalid_argument("Heap: allocation must be nonzero");
-  if (align == 0 || (align & (align - 1)) != 0) throw std::invalid_argument("Heap: alignment must be a power of two");
+  if (!is_pow2(align)) throw std::invalid_argument("Heap: alignment must be a power of two");
+  if (file && (file_offset > file->size() || bytes > file->size() - file_offset))
+    throw std::out_of_range("Heap: borrowed span exceeds its file mapping");
   if (is_parked_) throw std::logic_error("Heap: alloc_unmapped while parked");
   ensure_reserved();
   const bool starting_tail = (tail_start_ == k_no_tail);
   if (starting_tail && handles_.size() < sizes_.size())
     throw std::logic_error("Heap: alloc_unmapped on partially unmapped heap");
   const std::size_t cur_used = starting_tail ? mapped_ : used_;
-  const std::size_t offset = round_up(base_ + cur_used, align) - base_, end = offset + bytes;
-  if (end > reserved_) throw std::bad_alloc();
-  const std::size_t pin_from = host_defer_pin_ ? k_no_tail : (starting_tail ? mapped_ : tail_start_);
-  ensure_host(end, pin_from);
-  host_->commit(cur_used, end - cur_used);
+  const std::size_t pad = (align - ((base_ + cur_used) & (align - 1))) & (align - 1);
+  if (pad > reserved_ - cur_used || bytes > reserved_ - cur_used - pad) throw std::bad_alloc();
+  const std::size_t offset = cur_used + pad, end = offset + bytes;
+
+  std::unique_ptr<PinnedUploader> first_uploader;
+  if (end > virtual_mapped_) reserve_one(sizes_);
+  if (file) {
+    reserve_one(borrowed_);
+    if (!uploader_) first_uploader = std::make_unique<PinnedUploader>("heap_borrowed");
+  }
+  const std::size_t pin_from = (file || host_defer_pin_) ? k_no_tail : (starting_tail ? mapped_ : tail_start_);
+  ensure_host(end, pin_from, cur_used, file ? pad : end - cur_used);
+
+  if (file) {
+    if (first_uploader) uploader_ = std::move(first_uploader);
+    unpin_shadow();
+    host_->decommit(offset, bytes);
+    borrowed_.push_back({offset, bytes, std::move(file), file_offset});
+  }
   if (starting_tail) tail_start_ = mapped_;
   if (end > virtual_mapped_) {
     const std::size_t size = round_up(end - virtual_mapped_, granularity_);
@@ -263,35 +303,58 @@ void Heap::align_granularity() {
 void Heap::reset() {
   if (!handles_.empty()) {
     CUDA_CHECK(cudaDeviceSynchronize());  // perf-lint-ok: cold VMM teardown before cuMemUnmap
-    const Driver& cu = driver();
-    std::size_t at = 0;
-    for (std::size_t i = 0; i < handles_.size(); ++i) {
-      cu.mem_unmap(CUdeviceptr(base_ + at), sizes_[i]);
-      cu.mem_release(CUmemGenericAllocationHandle(handles_[i]));
-      at += sizes_[i];
-    }
-    handles_.clear();
+    unmap_range(0, 0);
   }
   sizes_.clear();
   mapped_ = virtual_mapped_ = used_ = 0;
   tail_start_ = k_no_tail;
+  uploader_.reset();
+  borrowed_.clear();
   host_.reset();
   host_reserved_ = 0;
-  unpin_host();
+  unpin_shadow();
   is_parked_ = false;
   host_valid_ = false;
   host_defer_pin_ = false;
 }
 
-const std::byte* Heap::host_at(std::size_t offset) const {
-  if (!host_ || offset > used_ || (!host_valid_ && offset < tail_start_))
-    throw std::logic_error("Heap: host_at requires a valid host snapshot");
-  return host_->data() + offset;
+std::size_t Heap::borrowed_bytes() const noexcept {
+  std::size_t bytes = 0;
+  for (const Borrowed& span : borrowed_) bytes += span.bytes;
+  return bytes;
+}
+
+std::vector<Copy> Heap::sources(std::size_t offset, std::size_t bytes) const {
+  std::vector<Copy> copies;
+  const std::size_t end = offset + bytes;
+  std::size_t cursor = offset;
+  for (const Borrowed& span : borrowed_) {
+    if (span.offset >= end) break;
+    const std::size_t from = std::max(cursor, span.offset);
+    const std::size_t to = std::min(end, span.offset + span.bytes);
+    if (from >= to) continue;
+    if (cursor < from) copies.push_back({host_->data() + cursor, cursor - offset, from - cursor});
+    copies.push_back({span.file->data() + span.file_offset + (from - span.offset), from - offset, to - from,
+                      span.file.get()});
+    cursor = to;
+  }
+  if (cursor < end) copies.push_back({host_->data() + cursor, cursor - offset, end - cursor});
+  return copies;
+}
+
+std::vector<Copy> Heap::host_copies(std::size_t offset, std::size_t bytes) const {
+  if (!host_ || offset > used_ || bytes > used_ - offset || (!host_valid_ && offset < tail_start_))
+    throw std::logic_error("Heap: host_copies requires a valid host range");
+  return sources(offset, bytes);
 }
 
 std::byte* Heap::host_mut_at(std::size_t offset) {
   if (!host_ || offset > host_->size() || offset < tail_start_)
     throw std::logic_error("Heap: host_mut_at requires an offset inside the unmapped host tail");
+  for (const Borrowed& span : borrowed_) {
+    if (span.offset > offset) break;
+    if (offset - span.offset < span.bytes) throw std::logic_error("Heap: borrowed bytes are read-only");
+  }
   return host_->data() + offset;
 }
 
@@ -307,89 +370,79 @@ void Heap::set_resident(std::size_t keep_bytes, cudaStream_t stream, HostPin pin
   if (cur == keep_chunks) {
     if (pin == HostPin::unpinned && host_ && host_->is_pinned()) {
       gpu::sync_setup(stream);
-      unpin_host();
+      unpin_shadow();
     }
-    is_parked_ = (mapped_ == 0 && used_ > 0);
-    return;
-  }
-  const Driver& cu = driver();
-  if (keep_chunks < cur) {
+  } else if (keep_chunks < cur) {
     if (!host_valid_) {
       if (cur < sizes_.size() && tail_start_ > mapped_)
         throw std::logic_error("Heap: cannot snapshot partially unmapped heap");
       if (host_ != nullptr && host_->is_pinned()) gpu::sync_setup(stream);
       ensure_host(used_, k_no_tail);
       const std::size_t snap_bytes = std::min(mapped_, used_);
-      if (snap_bytes > 0) {
-        host_->commit(0, snap_bytes);
-        CUDA_CHECK(cudaMemcpyAsync(host_->data(), reinterpret_cast<void*>(base_), snap_bytes, cudaMemcpyDeviceToHost,
-                                   stream));
+      for (const Copy& copy : sources(0, snap_bytes)) {
+        if (copy.file) continue;
+        host_->commit(copy.offset, copy.bytes);
+        CUDA_CHECK(cudaMemcpyAsync(host_->data() + copy.offset, reinterpret_cast<void*>(base_ + copy.offset),
+                                   copy.bytes, cudaMemcpyDeviceToHost, stream));
       }
-      host_valid_ = true;
     }
 
     gpu::sync_setup(stream);
-    std::size_t at = target_mapped;
-    for (std::size_t i = keep_chunks; i < cur; ++i) {
-      cu.mem_unmap(CUdeviceptr(base_ + at), sizes_[i]);
-      cu.mem_release(CUmemGenericAllocationHandle(handles_[i]));
-      at += sizes_[i];
-    }
-    handles_.resize(keep_chunks);
+    host_valid_ = true;
+    unmap_range(keep_chunks, target_mapped);
     mapped_ = target_mapped;
     if (pin == HostPin::tail) pin_host_tail(mapped_);
-    else unpin_host();
+    else unpin_shadow();
   } else {
     const std::size_t old_mapped = mapped_;
     if (!host_ || (!host_valid_ && old_mapped < tail_start_))
       throw std::logic_error("Heap: cannot restore without a valid host snapshot");
+    const std::size_t copy_end = std::min(target_mapped, used_);
+    const std::size_t copy_bytes = copy_end - old_mapped;
+    const bool need_unpin =
+        host_->is_pinned() && (target_mapped >= used_ || pin == HostPin::unpinned || host_pin_from_ < target_mapped);
     std::size_t at = old_mapped;
     try {
+      handles_.reserve(keep_chunks);
       for (std::size_t i = cur; i < keep_chunks; ++i) {
         handles_.push_back(map_pages(base_ + at, sizes_[i], device_));
         at += sizes_[i];
       }
-    } catch (...) {
-      std::size_t undo = old_mapped;
-      for (std::size_t i = cur; i < handles_.size(); ++i) {
-        cu.mem_unmap(CUdeviceptr(base_ + undo), sizes_[i]);
-        cu.mem_release(CUmemGenericAllocationHandle(handles_[i]));
-        undo += sizes_[i];
+      if (copy_bytes > 0) {
+        if (uploader_) {
+          for (const Copy& copy : sources(old_mapped, copy_bytes))
+            uploader_->upload_streamed(reinterpret_cast<void*>(base_ + old_mapped + copy.offset), copy, stream);
+        } else if (!host_->is_pinned() && copy_bytes >= k_restore_uploader_min_bytes) {
+          PinnedUploader uploader("heap_restore", PinnedUploader::k_default_slot_bytes);
+          uploader.upload(reinterpret_cast<void*>(base_ + old_mapped), host_->data() + old_mapped, copy_bytes, stream);
+          uploader.drain();
+        } else {
+          CUDA_CHECK(cudaMemcpyAsync(reinterpret_cast<void*>(base_ + old_mapped), host_->data() + old_mapped, copy_bytes,
+                                     cudaMemcpyHostToDevice, stream));
+        }
       }
-      handles_.resize(cur);
+      if (need_unpin || copy_bytes > 0) gpu::sync_setup(stream);
+    } catch (...) {
+      gpu::drain_stream(stream);
+      unmap_range(cur, old_mapped);
+      if (uploader_) uploader_->release_staging();
       throw;
     }
     mapped_ = at;
-    const std::size_t copy_end = std::min(mapped_, used_);
-    const std::size_t copy_bytes = copy_end > old_mapped ? (copy_end - old_mapped) : 0;
+    if (need_unpin) unpin_shadow();
     if (copy_bytes > 0) {
-      if (!host_->is_pinned() && copy_bytes >= k_restore_uploader_min_bytes) {
-        PinnedUploader uploader("heap_restore", PinnedUploader::k_default_slot_bytes);
-        uploader.upload(reinterpret_cast<void*>(base_ + old_mapped), host_->data() + old_mapped, copy_bytes, stream);
-        uploader.drain();
-      } else {
-        CUDA_CHECK(cudaMemcpyAsync(reinterpret_cast<void*>(base_ + old_mapped), host_->data() + old_mapped, copy_bytes,
-                                   cudaMemcpyHostToDevice, stream));
-      }
+      host_->decommit(0, mapped_ >= used_ ? host_->size() : copy_end);
+      host_valid_ = false;
+      tail_start_ = (mapped_ < used_) ? mapped_ : k_no_tail;
     }
-    if (host_) {
-      const bool need_unpin =
-          host_->is_pinned() && (mapped_ >= used_ || pin == HostPin::unpinned || host_pin_from_ < mapped_);
-      if (need_unpin || copy_bytes > 0) gpu::sync_setup(stream);
-      if (need_unpin) unpin_host();
-      if (copy_bytes > 0) {
-        host_->decommit(0, mapped_ >= used_ ? host_->size() : copy_end);
-        host_valid_ = false;
-        tail_start_ = (mapped_ < used_) ? mapped_ : k_no_tail;
-      }
-      if (mapped_ >= used_ || pin == HostPin::unpinned) {
-        unpin_host();
-      } else {
-        pin_host_tail(mapped_);
-      }
+    if (mapped_ >= used_ || pin == HostPin::unpinned) {
+      unpin_shadow();
+    } else {
+      pin_host_tail(mapped_);
     }
   }
   is_parked_ = (mapped_ == 0 && used_ > 0);
+  if (uploader_ && (is_parked_ || mapped_ >= used_ || pin == HostPin::unpinned)) uploader_->release_staging();
 }
 
 void Heap::park(cudaStream_t stream, HostPin pin) { set_resident(0, stream, pin); }

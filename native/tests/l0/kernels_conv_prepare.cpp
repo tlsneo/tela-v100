@@ -1,13 +1,6 @@
-// L0: the encoder's group-norm statistics and prepare pass against an FP64 oracle, on seeded random clips of the shapes
-// the encoder runs (level 0 down to level 5, a single-frame sheet, conv_in's 3 channels, batches of 1 and 2), in both
-// formats. The statistics must match the oracle's per frame and group. The fp16 output must land within the larger of
-// the output rounding floor (the error of rounding the oracle itself to FP16) and the reference kernel's own error from
-// results/R3-VAE/prepare-reference-errors.json when it exists; padding must be exact; the int8 scale must be the
-// oracle's and every code its round(value / scale) except where the value sits on a tie. Both passes must run at 70 %
-// of the card's DRAM bandwidth on the level-0 shape. `small` runs the cases under 4M values, for a sanitizer. A hash of
-// every output locks the build: a change that moves one bit fails until the new hash is written down on purpose.
-#include "check.h"
+#include "test_gpu_utils.h"
 #include "core/check.h"
+#include "gpu/profile.h"
 #include "kernels/conv/conv.h"
 
 #include <algorithm>
@@ -50,7 +43,6 @@ void lock(const void* bytes, std::size_t count) {
   for (std::size_t i = count / 8 * 8; i < count; ++i) hash = (hash ^ static_cast<const unsigned char*>(bytes)[i]) * 1099511628211ull;
 }
 
-// Runs body(i) for i in [0, n) on the machine's threads; each i writes only its own slot.
 void parallel_for(int n, const std::function<void(int)>& body) {
   const int threads = std::max(1, std::min<int>(n, static_cast<int>(std::thread::hardware_concurrency())));
   std::vector<std::jthread> pool;
@@ -66,7 +58,6 @@ std::uint64_t mix(std::uint64_t z) {
   return z ^ (z >> 31);
 }
 
-// A pure function of (seed, index), so a clip fills in parallel: uniform in [-1, 1), exact in FP32.
 double unit(std::uint64_t seed, std::uint64_t index) {
   return double(mix(seed + (index + 1) * 0x9E3779B97F4A7C15ull) >> 40) * (2.0 / 16777216.0) - 1.0;
 }
@@ -85,7 +76,6 @@ int channels_of(const Case& c, Format format) { return c.x.c == 3 ? (format == F
 
 int reflect(int i, int n) { return i < 0 ? -i : i >= n ? 2 * n - 2 - i : i; }
 
-// The oracle: the clip, its gamma and beta, and every per-frame statistic and per-item maximum in FP64.
 struct Oracle {
   Case c;
   std::vector<__half> x, gamma, beta;
@@ -94,9 +84,6 @@ struct Oracle {
   std::size_t rows() const { return std::size_t(c.x.h) * c.x.w; }
   int frames() const { return c.x.n * c.x.d; }
 
-  // Every channel has its own offset and spread (a few are far off zero), each frame its own gain, and one value
-  // in 4096 is an outlier that grows with the frame number: so the frames' groups differ in mean and variance, a
-  // statistic over the wrong frames or an E[x^2] - E[x]^2 shows, and the largest value of an item is not in its first frame.
   explicit Oracle(const Case& cs) : c(cs) {
     const int channels = c.x.c;
     x.resize(c.values()), gamma.resize(channels), beta.resize(channels);
@@ -142,7 +129,6 @@ struct Oracle {
     for (int f = 0; f < frames(); ++f) peak[f / c.x.d] = std::max(peak[f / c.x.d], frame_peak[f]);
   }
 
-  // What the next convolution reads at (frame, y, x, channel) of the unpadded clip.
   double value(int f, int y, int xx, int ch) const {
     const double v = double(__half2float(x[((std::size_t(f) * c.x.h + y) * c.x.w + xx) * c.x.c + ch]));
     if (!c.is_norm) return v;
@@ -153,22 +139,6 @@ struct Oracle {
   }
 };
 
-template <class T>
-T* upload(const std::vector<T>& host) {
-  T* device = nullptr;
-  CUDA_CHECK(cudaMalloc(&device, host.size() * sizeof(T)));
-  CUDA_CHECK(cudaMemcpy(device, host.data(), host.size() * sizeof(T), cudaMemcpyHostToDevice));
-  return device;
-}
-
-template <class T>
-std::vector<T> download(const void* device, std::size_t count) {
-  std::vector<T> host(count);
-  CUDA_CHECK(cudaMemcpy(host.data(), device, count * sizeof(T), cudaMemcpyDeviceToHost));
-  return host;
-}
-
-// The reference kernel's rel L2 error against the oracle per case, from the lead's measurement; empty before it exists.
 std::vector<std::pair<std::string, double>> reference_errors() {
   const std::filesystem::path root = check::data_root();
   const std::filesystem::path file = root.empty() ? std::filesystem::path{} : (root / "refs/R3-VAE/prepare-reference-errors.json");
@@ -180,16 +150,11 @@ std::vector<std::pair<std::string, double>> reference_errors() {
   return out;
 }
 
-// What one frame of the compare adds up.
 struct Sums {
   double ours = 0, floor = 0, norm = 0, worst_tie = 0;
   long long bad_pad = 0, flips = 0, bad_codes = 0;
 };
 
-// One output frame of the padded tensor against the oracle. A padded position (a zero frame, a filled channel, a
-// reflected row or column) must be bit-equal to what it copies: zero, or our own output at the reflected source, so a
-// wrong reflect or a zero border fails here even where the oracle's error is small. In int8, ties are the one place a
-// code may differ from round(value / scale): within `tie_band` of a half, by one.
 template <class Code>
 Sums compare_frame(const Oracle& o, const Case& c, int channels, int fo, const Code* out, double scale) {
   const int frames_out = c.x.d + c.pad.front, item = fo / frames_out, t = fo % frames_out - c.pad.front;
@@ -223,10 +188,10 @@ Sums compare_frame(const Oracle& o, const Case& c, int channels, int fo, const C
   return s;
 }
 
-struct Device {
-  __half *x = nullptr, *gamma = nullptr, *beta = nullptr;
-  float* stats = nullptr;
-  void* prepared = nullptr;
+struct ConvBuffers {
+  test_gpu::DeviceBuf<__half> x, gamma, beta;
+  test_gpu::DeviceBuf<float> stats;
+  test_gpu::DeviceBuf<std::byte> prepared;
 };
 
 double median(std::vector<double> v) {
@@ -234,10 +199,7 @@ double median(std::vector<double> v) {
   return v[v.size() / 2];
 }
 
-// Both passes back to back, timed with events over `runs` launches after a warm-up. The bytes are what each pass
-// moves through DRAM once: one read of x per pass (the statistics, the int8 maximum, the write) and the padded output
-// written; the reflected rows are re-reads that hit the cache.
-void check_speed(const Case& c, Format format, const Device& d, std::size_t prepared_bytes) {
+void check_speed(const Case& c, Format format, const ConvBuffers& d, std::size_t prepared_bytes) {
   constexpr int runs = 7;
   const int channels = channels_of(c, format);
   const Pad pad = c.pad;
@@ -247,8 +209,8 @@ void check_speed(const Case& c, Format format, const Device& d, std::size_t prep
   std::vector<double> ms;
   for (int i = 0; i < runs + 1; ++i) {
     CUDA_CHECK(cudaEventRecord(begin, nullptr));
-    conv::stats(path, d.x, shape, groups, eps, d.stats, nullptr);
-    conv::prepare(path, format, d.x, shape, d.stats, d.gamma, d.beta, groups, pad, channels, d.prepared, nullptr);
+    conv::stats(path, d.x.ptr, shape, groups, eps, d.stats.ptr, nullptr);
+    conv::prepare(path, format, d.x.ptr, shape, d.stats.ptr, d.gamma.ptr, d.beta.ptr, groups, pad, channels, d.prepared.ptr, nullptr);
     CUDA_CHECK(cudaEventRecord(end, nullptr));
     CUDA_CHECK(cudaEventSynchronize(end));
     float elapsed = 0;
@@ -261,7 +223,7 @@ void check_speed(const Case& c, Format format, const Device& d, std::size_t prep
   CUDA_CHECK(cudaDeviceGetAttribute(&bus_bits, cudaDevAttrGlobalMemoryBusWidth, 0));
   CUDA_CHECK(cudaDeviceGetAttribute(&sm_khz, cudaDevAttrClockRate, 0));
   CUDA_CHECK(cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, 0));
-  const double peak = (integrated ? 1.0 : 2.0) * clock_khz * 1e3 * bus_bits / 8 / 1e9;
+  const double peak = gpu::dram_peak_gbps(clock_khz, bus_bits, integrated != 0);
   const double x_bytes = double(c.values()) * sizeof(__half), passes = format == Format::int8 ? 3 : 2;
   const double gbps = (passes * x_bytes + double(prepared_bytes)) / (median(ms) * 1e-3) / 1e9;
   std::printf("  speed %-10s %s: %.3f ms (min %.3f, max %.3f of %d), %.0f GB/s = %.1f %% of %.0f GB/s DRAM peak (SM clock cap %d MHz)\n", c.name,
@@ -272,16 +234,15 @@ void check_speed(const Case& c, Format format, const Device& d, std::size_t prep
 
 void run_case(const Case& c, bool is_small, const std::vector<std::pair<std::string, double>>& references) {
   const Oracle o(c);
-  Device d;
-  d.x = upload(o.x), d.gamma = upload(o.gamma), d.beta = upload(o.beta);
+  ConvBuffers d{test_gpu::DeviceBuf<__half>(o.x), test_gpu::DeviceBuf<__half>(o.gamma), test_gpu::DeviceBuf<__half>(o.beta), {}, {}};
   const std::size_t frames = std::size_t(c.x.n) * c.x.d;
 
   if (c.is_norm) {
-    CUDA_CHECK(cudaMalloc(&d.stats, conv::stats_bytes(c.x, groups)));
-    CUDA_CHECK(cudaMemset(d.stats, 0xFF, conv::stats_bytes(c.x, groups)));
-    conv::stats(path, d.x, c.x, groups, eps, d.stats, nullptr);
+    d.stats = test_gpu::DeviceBuf<float>(conv::stats_bytes(c.x, groups) / sizeof(float));
+    d.stats.fill_byte(0xFF);
+    conv::stats(path, d.x.ptr, c.x, groups, eps, d.stats.ptr, nullptr);
     CUDA_CHECK(cudaDeviceSynchronize());
-    const std::vector<float> got = download<float>(d.stats, frames * groups * 2);
+    const std::vector<float> got = d.stats.download(frames * groups * 2);
     double worst_mean = 0, worst_rstd = 0;
     for (std::size_t i = 0; i < frames * groups; ++i) {
       worst_mean = std::max(worst_mean, std::fabs(double(got[2 * i]) - o.mean[i]) * o.rstd[i]);
@@ -295,10 +256,10 @@ void run_case(const Case& c, bool is_small, const std::vector<std::pair<std::str
   for (Format format : {Format::fp16, Format::int8}) {
     const int channels = channels_of(c, format);
     const std::size_t bytes = conv::prepared_bytes(format, c.x, c.pad, channels);
-    CUDA_CHECK(cudaMalloc(&d.prepared, bytes));
-    CUDA_CHECK(cudaMemset(d.prepared, 0x7F, bytes));
-    const conv::Input in = conv::prepare(path, format, d.x, c.x, d.stats, c.is_norm ? d.gamma : nullptr, c.is_norm ? d.beta : nullptr, groups,
-                                         c.pad, channels, d.prepared, nullptr);
+    d.prepared = test_gpu::DeviceBuf<std::byte>(bytes);
+    d.prepared.fill_byte(0x7F);
+    const conv::Input in = conv::prepare(path, format, d.x.ptr, c.x, d.stats.ptr, c.is_norm ? d.gamma.ptr : nullptr,
+                                         c.is_norm ? d.beta.ptr : nullptr, groups, c.pad, channels, d.prepared.ptr, nullptr);
     CUDA_CHECK(cudaDeviceSynchronize());
     const Shape s = in.shape;
     require(s.n == c.x.n && s.d == c.x.d + c.pad.front && s.h == c.x.h + c.pad.top + c.pad.bottom && s.w == c.x.w + c.pad.left + c.pad.right &&
@@ -309,12 +270,12 @@ void run_case(const Case& c, bool is_small, const std::vector<std::pair<std::str
     std::vector<Sums> sums(frames_out);
     const std::string label = std::string(c.name) + (format == Format::fp16 ? " fp16" : " int8");
     if (format == Format::fp16) {
-      const std::vector<__half> got = download<__half>(in.codes, count);
+      const std::vector<__half> got = test_gpu::download_vec<__half>(in.codes, count);
       parallel_for(frames_out, [&](int fo) { sums[fo] = compare_frame<__half>(o, c, channels, fo, got.data(), 0.0); });
       lock(got.data(), count * sizeof(__half));
     } else {
-      const std::vector<float> scale = download<float>(in.scale, c.x.n);
-      const std::vector<std::int8_t> got = download<std::int8_t>(in.codes, count);
+      const std::vector<float> scale = test_gpu::download_vec<float>(in.scale, c.x.n);
+      const std::vector<std::int8_t> got = test_gpu::download_vec<std::int8_t>(in.codes, count);
       double worst_scale = 0;
       for (int n = 0; n < c.x.n; ++n) worst_scale = std::max(worst_scale, std::fabs(double(scale[n]) - o.peak[n] / 127.0) / (o.peak[n] / 127.0));
       std::printf("  %-18s scale: worst error %.2e of the oracle's (bar %.0e)\n", label.c_str(), worst_scale, scale_bar);
@@ -343,20 +304,15 @@ void run_case(const Case& c, bool is_small, const std::vector<std::pair<std::str
       require(total.bad_codes == 0, label + ": codes are not round(value / scale)");
     }
     if (c.is_speed && !is_small) check_speed(c, format, d, bytes);
-    CUDA_CHECK(cudaFree(d.prepared));
   }
-  for (void* p : {static_cast<void*>(d.x), static_cast<void*>(d.gamma), static_cast<void*>(d.beta), static_cast<void*>(d.stats)}) CUDA_CHECK(cudaFree(p));
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
-  return check::run("kernels_conv_prepare", [&] {
-    int count = 0;
-    if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) throw check::Skip{"no CUDA device"};
+  return test_gpu::run("kernels_conv_prepare", [&] {
     const bool is_small = argc > 1 && std::string(argv[1]) == "small";
 
-    // The causal 3x3x3 pad (2 frames in front, 1 reflected on every side) and the downsample's (bottom and right only).
     constexpr Pad same{2, 1, 1, 1, 1}, down{2, 0, 1, 0, 1}, sheet{0, 1, 1, 1, 1};
     const std::vector<Case> cases = {
         {"tile", {2, 3, 20, 18, 64}, true, same, 11},

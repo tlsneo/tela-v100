@@ -79,29 +79,15 @@ void query_term_size(int, int& cols, int& rows) {
 #else
 constexpr int k_stderr_fd = STDERR_FILENO;
 volatile sig_atomic_t g_hud_tty_fd = -1;
-bool g_cli_signals_installed = false, g_hud_signals_installed = false;
-struct sigaction g_prev_sigint {}, g_prev_sigterm {};
+bool g_cli_signals_installed = false;
 
 void hud_signal_handler(int sig) {
   if (const int fd = g_hud_tty_fd; fd >= 0) { const ssize_t r = ::write(fd, "\x1b[?25h\n", 7); (void)r; }
   ::_exit(128 + sig);
 }
-void install_signal_handlers(int tty_fd) {
-  g_hud_tty_fd = tty_fd;
-  if (g_hud_signals_installed || g_cli_signals_installed) return;
-  struct sigaction sa {};
-  sa.sa_handler = hud_signal_handler;
-  sigemptyset(&sa.sa_mask);
-  ::sigaction(SIGINT, &sa, &g_prev_sigint);
-  ::sigaction(SIGTERM, &sa, &g_prev_sigterm);
-  g_hud_signals_installed = true;
-}
+void install_signal_handlers(int tty_fd) { g_hud_tty_fd = tty_fd; }
 void restore_signal_handlers() {
   g_hud_tty_fd = (g_cli_signals_installed && os::is_tty(k_stderr_fd)) ? k_stderr_fd : -1;
-  if (!g_hud_signals_installed) return;
-  ::sigaction(SIGINT, &g_prev_sigint, nullptr);
-  ::sigaction(SIGTERM, &g_prev_sigterm, nullptr);
-  g_hud_signals_installed = false;
 }
 void query_term_size(int fd, int& cols, int& rows) {
   struct winsize ws {};
@@ -165,7 +151,7 @@ std::vector<int> select_keyframe_indices(int video_t, int max_frames) {
   return out;
 }
 
-PreviewGrid preview_grid(int video_w, int video_h, int term_cols, int term_rows) {
+PreviewGrid fit_preview_grid(int video_w, int video_h, int term_cols, int term_rows) {
   const bool wide_term = (term_cols >= 92) && (term_rows == 0 || term_rows >= 28);
   int max_rows = wide_term ? 20 : 15;
   if (term_rows > 0) max_rows = std::clamp(std::min(max_rows, term_rows - 10), 12, 20);
@@ -191,8 +177,8 @@ void project_latent_rgb(const float* z0, int video_h, int video_w, std::uint8_t*
   const std::size_t hw = std::size_t(video_h) * std::size_t(video_w);
   for (std::size_t idx = 0; idx < hw; ++idx) {
     for (int rgb = 0; rgb < 3; ++rgb) {
-      float v = kLatentToRgbBias[rgb];
-      for (int c = 0; c < 24; ++c) v += kLatentToRgb[rgb][c] * z0[std::size_t(c) * hw + idx];
+      float v = k_latent_to_rgb_bias[rgb];
+      for (int c = 0; c < 24; ++c) v += k_latent_to_rgb[rgb][c] * z0[std::size_t(c) * hw + idx];
       rgb_out[idx * 3 + rgb] = static_cast<std::uint8_t>(std::clamp(v, 0.0f, 255.0f) + 0.5f);
     }
   }
@@ -266,7 +252,7 @@ std::vector<std::uint8_t> make_placeholder_rgb(int w, int h) {
 }
 
 std::string base64_encode(const std::uint8_t* data, std::size_t len) {
-  static constexpr char kA[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  static constexpr char k_b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
   if (!data || len == 0) return {};
   std::string out;
   out.reserve(((len + 2) / 3) * 4);
@@ -274,10 +260,10 @@ std::string base64_encode(const std::uint8_t* data, std::size_t len) {
     const std::uint32_t t = (std::uint32_t(data[i]) << 16) |
                             ((i + 1 < len ? std::uint32_t(data[i + 1]) : 0u) << 8) |
                             (i + 2 < len ? std::uint32_t(data[i + 2]) : 0u);
-    out.push_back(kA[(t >> 18) & 0x3Fu]);
-    out.push_back(kA[(t >> 12) & 0x3Fu]);
-    out.push_back((i + 1 < len) ? kA[(t >> 6) & 0x3Fu] : '=');
-    out.push_back((i + 2 < len) ? kA[t & 0x3Fu] : '=');
+    out.push_back(k_b64[(t >> 18) & 0x3Fu]);
+    out.push_back(k_b64[(t >> 12) & 0x3Fu]);
+    out.push_back((i + 1 < len) ? k_b64[(t >> 6) & 0x3Fu] : '=');
+    out.push_back((i + 2 < len) ? k_b64[t & 0x3Fu] : '=');
   }
   return out;
 }
@@ -315,11 +301,11 @@ std::pair<int, int> kitty_preview_size(int decoded_w, int decoded_h, int max_edg
 std::string render_kitty_image(const std::uint8_t* rgb, int w, int h, int cols, int rows) {
   if (!rgb || w <= 0 || h <= 0 || cols <= 0 || rows <= 0) return {};
   const std::string b64 = base64_encode(rgb, std::size_t(w) * std::size_t(h) * 3);
-  constexpr std::size_t kChunk = 4096;
+  constexpr std::size_t k_chunk = 4096;
   std::string out;
-  out.reserve(b64.size() + (b64.size() / kChunk + 2) * 48);
-  for (std::size_t off = 0; off < b64.size(); off += kChunk) {
-    const std::size_t n = std::min(kChunk, b64.size() - off);
+  out.reserve(b64.size() + (b64.size() / k_chunk + 2) * 48);
+  for (std::size_t off = 0; off < b64.size(); off += k_chunk) {
+    const std::size_t n = std::min(k_chunk, b64.size() - off);
     const int more = (off + n < b64.size()) ? 1 : 0;
     out += (off == 0) ? std::format("\x1b_Ga=T,f=24,s={},v={},c={},r={},C=1,q=2,m={};", w, h, cols, rows, more)
                       : std::format("\x1b_Gm={};", more);
@@ -368,14 +354,12 @@ std::vector<std::uint8_t> sfumato_encode_levels(int width, double elapsed_s) {
 std::string sfumato_glyphs(const std::vector<std::uint8_t>& levels) {
   std::string out;
   out.reserve(levels.size() * 3);
-  for (std::uint8_t lv : levels) out += kSfumatoGlyphs[std::min<std::size_t>(lv, 4)];
+  for (std::uint8_t lv : levels) out += k_sfumato_glyphs[std::min<std::size_t>(lv, 4)];
   return out;
 }
 
-std::string sfumato_mark() { return std::string(pal::sfumato_mark); }
-
 std::string sfumato_bar_from_levels(const std::vector<std::uint8_t>& levels) {
-  static constexpr std::array<std::string_view, 5> tones = {
+  static constexpr std::array<std::string_view, 5> k_tones = {
       pal::smoke700, pal::smoke600, pal::smoke500, pal::smoke300, pal::bone100,
   };
   std::string out;
@@ -383,8 +367,8 @@ std::string sfumato_bar_from_levels(const std::vector<std::uint8_t>& levels) {
   int prev = -1;
   for (std::uint8_t raw : levels) {
     const int lv = std::min<int>(raw, 4);
-    if (lv != prev) { out += tones[lv]; prev = lv; }
-    out += kSfumatoGlyphs[lv];
+    if (lv != prev) { out += k_tones[lv]; prev = lv; }
+    out += k_sfumato_glyphs[lv];
   }
   return out + std::string(pal::reset);
 }
@@ -500,15 +484,15 @@ std::array<std::string, 5> format_hud_lines(const HudSnapshot& s) {
   }
   std::string line2 = std::format("{}{:<10}{} {}   {}", pal::bone100, stage_lbl, pal::reset, bar, timing);
 
-  constexpr double gib = 1024.0 * 1024.0 * 1024.0;
-  const double cap_gb = double(s.vram_budget_bytes > 0 ? s.vram_budget_bytes : s.vram_total_bytes) / gib;
+  constexpr double k_gib = 1024.0 * 1024.0 * 1024.0;
+  const double cap_gb = double(s.vram_budget_bytes > 0 ? s.vram_budget_bytes : s.vram_total_bytes) / k_gib;
   const std::string ring = s.resident_blocks >= s.total_blocks
                                ? "ring idle"
                                : (s.last_step_ms > 0.0 && s.stream_bytes > 0
                                       ? std::format("ring {:.1f} GB/s", (double(s.stream_bytes) / 1e9) / (s.last_step_ms / 1000.0))
                                       : "ring active");
   std::string line3 = std::format("{}{:<10}{} {}{:.1f} / {:.1f} GB{}{}{}/{} res{}{}{}{}",
-                                  pal::smoke500, "vram", pal::reset, pal::bone100, double(s.vram_used_bytes) / gib, cap_gb,
+                                  pal::smoke500, "vram", pal::reset, pal::bone100, double(s.vram_used_bytes) / k_gib, cap_gb,
                                   sep, pal::smoke300, s.resident_blocks, s.total_blocks, sep, pal::smoke500, ring, pal::reset);
 
   const bool active_dense = !s.is_spark || (s.phase == HudPhase::sample && s.step < 2);
@@ -603,7 +587,7 @@ void PreviewHud::callback(void* ctx, const h3_progress_event* event) {
 
 void PreviewHud::sync_stream() {
   if (has_stream_work_ && last_stream_) {
-    CUDA_CHECK(cudaStreamSynchronize(static_cast<cudaStream_t>(last_stream_)));
+    gpu::sync_download(static_cast<cudaStream_t>(last_stream_));
     has_stream_work_ = false;
   }
 }
@@ -613,7 +597,7 @@ void PreviewHud::clear_cal_line() {
 }
 
 void PreviewHud::reset_grid_locked(int video_w, int video_h) {
-  grid_ = preview_grid(video_w, video_h, term_cols_, term_rows_);
+  grid_ = fit_preview_grid(video_w, video_h, term_cols_, term_rows_);
   has_grid_ = true, has_decoded_rgb_ = false;
   decoded_preview_rgb_.clear(), kitty_apc_.clear(), preview_frames_.clear();
   preview_rgb_ = make_placeholder_rgb(grid_.px_w(), grid_.px_h());
@@ -737,7 +721,7 @@ void PreviewHud::on_stage_start(const h3_progress_event& ev, bool is_encode) {
     snap_.phase = is_encode ? HudPhase::encode : HudPhase::sample;
     snap_.step = snap_.block = 0;
     if (is_encode || !running_) {
-      snap_.has_encode = snap_.has_decode = is_encode;
+      snap_.has_decode = is_encode;
       reset_grid_locked(ev.video_w, ev.video_h);
       render_t0_ = Clock::now();
     }
@@ -786,7 +770,7 @@ void PreviewHud::on_decode_done(const h3_progress_event& ev) {
   {
     std::lock_guard<std::mutex> lock(mu_);
     if (!has_grid_ && ev.decoded_w > 0 && ev.decoded_h > 0) {
-      grid_ = preview_grid(ev.decoded_w, ev.decoded_h, term_cols_, term_rows_);
+      grid_ = fit_preview_grid(ev.decoded_w, ev.decoded_h, term_cols_, term_rows_);
       has_grid_ = true;
     }
     g = grid_;
@@ -814,7 +798,7 @@ void PreviewHud::on_done(const h3_progress_event& ev) {
     std::lock_guard<std::mutex> lock(mu_);
     apply_common_locked(ev);
     if (!has_grid_ && ev.decoded_w > 0 && ev.decoded_h > 0) {
-      grid_ = preview_grid(ev.decoded_w, ev.decoded_h, term_cols_, term_rows_);
+      grid_ = fit_preview_grid(ev.decoded_w, ev.decoded_h, term_cols_, term_rows_);
       has_grid_ = true;
     }
     snap_.phase = HudPhase::done;
@@ -882,7 +866,7 @@ void PreviewHud::on_event(const h3_progress_event& ev) {
 void PreviewHud::worker_loop() {
   std::vector<float> local_z0;
   std::vector<std::uint8_t> full_rgb, placeholder, decoded;
-  constexpr auto kAnimPeriod = std::chrono::milliseconds(220);
+  constexpr auto k_anim_period = std::chrono::milliseconds(220);
   last_anim_t_ = Clock::now();
   while (true) {
     HudSnapshot snap;
@@ -893,7 +877,7 @@ void PreviewHud::worker_loop() {
       std::unique_lock<std::mutex> lock(mu_);
       cv_.wait_for(lock, std::chrono::milliseconds(80), [&] { return !running_ || dirty_; });
       if (!running_) break;
-      anim_tick = !has_decoded_rgb_ && preview_frames_.size() > 1 && (Clock::now() - last_anim_t_ >= kAnimPeriod);
+      anim_tick = !has_decoded_rgb_ && preview_frames_.size() > 1 && (Clock::now() - last_anim_t_ >= k_anim_period);
       const bool periodic = (snap_.phase == HudPhase::encode || snap_.phase == HudPhase::decode);
       if (!dirty_ && !periodic && !anim_tick) continue;
       dirty_ = false, snap = snap_, g = grid_;

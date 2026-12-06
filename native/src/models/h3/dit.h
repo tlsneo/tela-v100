@@ -1,7 +1,6 @@
 #pragma once
 
 #include "core/arena.h"
-#include "core/config.h"
 #include "core/heap.h"
 #include "core/ring.h"
 #include "gpu/profile.h"
@@ -11,6 +10,7 @@
 #include "lora/lora.h"
 #include "lora/ref_branch.h"
 #include "models/common/sampler.h"
+#include "models/h3/config.h"
 #include "plan/plan.h"
 
 #include <cuda_bf16.h>
@@ -29,6 +29,8 @@
 #include <vector>
 
 namespace h3::model {
+
+inline constexpr plan::ModelDims k_plan_dims{block_count, heads, head_dim, hidden};
 
 struct DitGraphCache;
 namespace hessian { class Capture; struct LayerSpec; }
@@ -64,6 +66,20 @@ struct Request {
   layout::Layout layout_uncond;
   float cfg_scale = 0.f;
   std::filesystem::path dwd_adapter;
+  float keyframe_until = 0.f;
+  layout::Layout layout_no_kf;
+  layout::Layout layout_uncond_no_kf;
+  int cond_video_no_kf_rows = 0;
+  bool diff_diffusion = false;
+  int min_timesteps = 0, min_ranges = 0;
+  bool force_row_mod = false, force_video_head_t = false;
+
+  bool use_no_kf_layout(float sigma) const noexcept {
+    return layout_no_kf.rows > 0 && keyframe_until > 0.f && sigma < keyframe_until;
+  }
+  const layout::Layout& active_layout(float sigma) const noexcept {
+    return use_no_kf_layout(sigma) ? layout_no_kf : layout;
+  }
 };
 
 struct Result {
@@ -103,8 +119,6 @@ struct Weights {
   bool has_audio = true;
   int pdd_steps = 1;
   std::vector<float> pdd_sigmas;
-  std::vector<float> video_head_raw_w;
-  std::vector<float> video_head_raw_b;
   const __nv_bfloat16 *video_head = nullptr, *audio_head = nullptr;
   const float *video_head_bias = nullptr, *audio_head_bias = nullptr;
   __nv_bfloat16* video_head_dyn = nullptr;
@@ -162,6 +176,11 @@ struct Buffers {
   float* step_curve = nullptr;
   norm::Range* step_ranges = nullptr;
   int step_ranges_cap = 0;
+  std::int32_t* row_mod = nullptr;
+  std::int32_t* step_row_mod = nullptr;
+  int row_mod_stride = 0;
+  std::int32_t* video_head_t = nullptr;
+  int video_head_stride = 0;
   bool use_step_staging = false;
 };
 
@@ -203,7 +222,6 @@ using CalibrateProgress = std::function<void(int done, int total, double elapsed
 struct W4A4LoadOptions {
   std::filesystem::path act_scales;
   std::filesystem::path hessians_dir;
-  std::vector<lora::File> fold_loras;
   std::filesystem::path adapter_overlay;
   std::size_t vram_budget = 0;
   bool nvfp4_hadamard = false;
@@ -220,8 +238,6 @@ struct PddSpan {
 };
 PddConfig parse_pdd_config(std::string_view config_json, std::int64_t video_out_rows = 0);
 PddSpan pdd_span(std::span<const float> grid, int pdd_steps, float sigma, float sigma_next);
-void blend_pdd_head(std::span<const float> raw, std::size_t stride, std::span<const float> grid,
-                    int start, int stop, float* out);
 
 bool has_w4a4_blocks(const Safetensors& file);
 bool is_self_contained_w4a4(const Safetensors& file);
@@ -247,9 +263,13 @@ void prepare(Model& model, const Request& request, const plan::Settings& attenti
 struct Modulation {
   std::vector<float> timesteps;
   std::vector<norm::Range> ranges;
+  std::vector<std::int32_t> row_mod;
+  std::vector<std::int32_t> video_head_t;
   int video_t = 0, audio_t = 0;
+  bool use_row_mod = false;
 };
-Modulation assign_modulation(const Request& request, float sigma);
+float diff_threshold_for_step(const Request& request, int step, bool for_output = false) noexcept;
+Modulation assign_modulation(const Request& request, float sigma, float diff_threshold = -1.f);
 
 void run_refiner(Model& model, const __nv_bfloat16* states, int rows, __nv_bfloat16* text, cudaStream_t stream);
 
@@ -265,6 +285,7 @@ void evaluate(Model& model, const Request& request, int step, const plan::Settin
 
 void mask_input(const Request& request, const Latents& latents, int step, const float* x, float* x_in, cudaStream_t stream);
 void mask_output(const Latents& latents, float* denoised, cudaStream_t stream);
+void mask_output(const Request& request, const Latents& latents, int step, float* denoised, cudaStream_t stream);
 
 void step_lcm(const Request& request, const Latents& latents, int step, const float* denoised, float* x,
               cudaStream_t stream);

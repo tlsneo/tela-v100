@@ -1,6 +1,4 @@
-// The audio VAE encoder against the FP64 oracle and the reference: the final latents for both crops (reference rows and
-// target), every stage of the target encode, bit-exact parity of HostModel (0 MiB persistent VRAM), and speed.
-#include "check.h"
+#include "test_gpu_utils.h"
 #include "core/check.h"
 #include "core/safetensors.h"
 #include "models/h3/audio_vae.h"
@@ -23,7 +21,6 @@ using audio_vae::Stage;
 
 namespace {
 
-// Relative L2 distance between two same-sized tensors indexed by `at`, which maps our element i to the other tensor's index.
 template <class A, class B, class Map>
 double distance(const A& a, const B& b, Map at) {
   double diff = 0, norm = 0;
@@ -48,7 +45,7 @@ std::size_t bit_diffs(const std::vector<float>& a, const std::vector<float>& b) 
 }  // namespace
 
 int main() {
-  return check::run("audio_vae_encode", [] {
+  return test_gpu::run("audio_vae_encode", [] {
     const Safetensors oracle(check::data("vae5/audio_oracle.safetensors")), reference(check::data("vae5/audio_reference.safetensors"));
     const std::string env = h3::os::env_var("H3_AUDIO_VAE");
     const std::filesystem::path weights =
@@ -69,7 +66,6 @@ int main() {
     cudaStream_t stream;
     CUDA_CHECK(cudaStreamCreate(&stream));
 
-    // Verify HostModel uses 0 MiB persistent VRAM (constructed after CUDA context is initialized).
     std::size_t free_before = 0, total_vram = 0, free_after = 0;
     CUDA_CHECK(cudaMemGetInfo(&free_before, &total_vram));
     const auto t_host0 = std::chrono::steady_clock::now();
@@ -105,7 +101,6 @@ int main() {
     std::vector<float> model_wave_latents[2];
     for (int c = 0; c < 2; ++c) {
       std::vector<Stage> stages;
-      // The bars judge the network on the golden's own resampled input; our resample is checked by its test and end to end below.
       const std::vector<float> latent = audio_vae::encode(model, given, crops[c], scratch, stream, c == 1 ? &stages : nullptr);
       const std::vector<float> host_latent = audio_vae::encode(host_model, given, crops[c], host_scratch, stream);
       check::require(bit_diffs(latent, host_latent) == 0, std::string("HostModel single-crop mismatch on ") + labels[c]);
@@ -119,14 +114,12 @@ int main() {
         const auto o = check::read<double>(oracle, "stage." + stage.name);
         const auto r = check::read<float>(reference, "stage." + stage.name);
         const std::size_t rows = stage.rows, cols = stage.cols;
-        // The oracle is [2, cols, rows] (channels first) except the head's output, which is [2, rows, cols] like ours.
         const bool is_rows_last = stage.name == "attn";
         const auto at = [&](std::size_t i) { return is_rows_last ? i : (i / (rows * cols)) * rows * cols + (i % cols) * rows + (i / cols) % rows; };
         judge("stage " + stage.name, distance(stage.values, o, at), distance(r, o, same), distance(stage.values, r, at));
       }
     }
 
-    // Verify HostModel multi-crop (single H2D upload) is bit-identical to Model.
     const auto host_pair = audio_vae::encode(host_model, wave, {crops[0], crops[1]}, host_scratch, stream);
     check::require(host_pair.size() == 2, "HostModel multi-crop wrong output count");
     check::require(bit_diffs(model_wave_latents[0], host_pair[0]) == 0, "HostModel multi-crop ref bit mismatch");
@@ -160,7 +153,6 @@ int main() {
     std::printf("both encodes (HostModel, 1x H2D)     : median %.1f ms (min %.1f, max %.1f)\n",
                 host_batch_ms[2], host_batch_ms.front(), host_batch_ms.back());
 
-    // Chunked Audio VAE checks: flat <= 800 MiB VRAM at 10s/30s/60s, exact chunk seam parity (< 1e-4), and 60s stress.
     const std::size_t sb_10s = audio_vae::scratch_bytes(host_model, 400);
     const std::size_t sb_30s = audio_vae::scratch_bytes(host_model, 1200);
     const std::size_t sb_60s = audio_vae::scratch_bytes(host_model, 2400);
@@ -171,9 +163,9 @@ int main() {
     check::require(sb_60s <= (std::size_t(800) << 20), "60s audio encode scratch exceeded 800 MiB");
 
     auto tile_wave = [&](int target_steps) {
-      const int target_samples = target_steps * audio_vae::step_samples;
-      audio_vae::Wave w{target_samples, std::vector<float>(std::size_t(audio_vae::streams) * target_samples)};
-      for (int s = 0; s < audio_vae::streams; ++s) {
+      const int target_samples = target_steps * audio_vae::k_step_samples;
+      audio_vae::Wave w{target_samples, std::vector<float>(std::size_t(audio_vae::k_streams) * target_samples)};
+      for (int s = 0; s < audio_vae::k_streams; ++s) {
         for (int i = 0; i < target_samples; ++i)
           w.samples[std::size_t(s) * target_samples + i] = wave.samples[std::size_t(s) * wave.count + (i % wave.count)];
       }
@@ -183,8 +175,6 @@ int main() {
     void* long_scratch = nullptr;
     CUDA_CHECK(cudaMalloc(&long_scratch, sb_60s));
     {
-      // Causal attention + finite conv RF (<= 12 steps): single-chunk 224-step encode and 2-chunk 400-step encode
-      // must agree on all steps [0..211] right across the 199|200 chunk boundary.
       const audio_vae::Wave w10 = tile_wave(400);
       const auto lat_200 = audio_vae::encode(host_model, w10, {0, 200}, long_scratch, stream);
       const auto lat_224 = audio_vae::encode(host_model, w10, {0, 224}, long_scratch, stream);
@@ -194,18 +184,17 @@ int main() {
 
       double diff = 0, norm = 0, max_abs = 0, seam_ctx_diff = 0, seam_ctx_norm = 0;
       constexpr int cmp_steps = 212;
-      for (int c = 0; c < audio_vae::channels; ++c) {
-        for (int s = 0; s < audio_vae::streams; ++s) {
+      for (int c = 0; c < audio_vae::k_channels; ++c) {
+        for (int s = 0; s < audio_vae::k_streams; ++s) {
           for (int t = 0; t < cmp_steps; ++t) {
-            const double a = lat_400[(std::size_t(c) * audio_vae::streams + s) * 400 + t];
-            const double b = lat_224[(std::size_t(c) * audio_vae::streams + s) * 224 + t];
+            const double a = lat_400[(std::size_t(c) * audio_vae::k_streams + s) * 400 + t];
+            const double b = lat_224[(std::size_t(c) * audio_vae::k_streams + s) * 224 + t];
             diff += (a - b) * (a - b);
             norm += b * b;
             max_abs = std::max(max_abs, std::abs(a - b));
           }
-          // Step 199 is the end of chunk 0: with right halo it sees real audio at [200..212), unlike the 200-step clip.
-          const double a199 = lat_400[(std::size_t(c) * audio_vae::streams + s) * 400 + 199];
-          const double b199 = lat_200[(std::size_t(c) * audio_vae::streams + s) * 200 + 199];
+          const double a199 = lat_400[(std::size_t(c) * audio_vae::k_streams + s) * 400 + 199];
+          const double b199 = lat_200[(std::size_t(c) * audio_vae::k_streams + s) * 200 + 199];
           seam_ctx_diff += (a199 - b199) * (a199 - b199);
           seam_ctx_norm += b199 * b199;
         }
@@ -222,7 +211,7 @@ int main() {
       const auto t60 = std::chrono::steady_clock::now();
       const auto lat_60 = audio_vae::encode(host_model, w60, {0, 2400}, long_scratch, stream);
       const double ms_60s = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t60).count();
-      check::require(lat_60.size() == std::size_t(audio_vae::channels) * audio_vae::streams * 2400, "60s latent shape");
+      check::require(lat_60.size() == std::size_t(audio_vae::k_channels) * audio_vae::k_streams * 2400, "60s latent shape");
       for (float v : lat_60) check::require(std::isfinite(v), "60s audio encode produced non-finite value");
       std::printf("60s audio encode (2400 steps, 1.92M samples): %.1f ms inside %.1f MiB scratch (OK)\n",
                   ms_60s, double(sb_60s) / 1048576.0);

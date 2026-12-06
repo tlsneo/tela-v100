@@ -25,6 +25,7 @@ struct NormArgs {
   const __nv_bfloat16* y;
   int stride, count;
   const norm::Range* ranges;
+  const std::int32_t* row_mod;
 };
 
 template <bool ActS8, int GroupSize, bool ApplyNorm = false>
@@ -78,43 +79,6 @@ __global__ void fold_smooth_lora_down_kernel(const __nv_bfloat16* __restrict__ l
   const int c = idx % cols;
   const float v = __bfloat162float(lora_down_raw[idx]) / __bfloat162float(smooth_scale[c]);
   lora_down_eff[idx] = __float2bfloat16_rn(v);
-}
-
-template <int GroupSize>
-__global__ void __launch_bounds__(256)
-    quantize_residual_weight_err_kernel(float* __restrict__ residual, int rows, int cols, float clip_ratio,
-                                        std::uint8_t* __restrict__ q_weight, __half* __restrict__ w_scale_nk) {
-  constexpr int kLanesPerGrp = GroupSize / 8;
-  constexpr int kGrpsPerBlock = 256 / kLanesPerGrp;
-  const int groups = cols / GroupSize;
-  const int grp_global = blockIdx.x * kGrpsPerBlock + (threadIdx.x / kLanesPerGrp);
-  if (grp_global >= rows * groups) return;
-  const int row = grp_global / groups;
-  const int g = grp_global % groups;
-  const int tg = threadIdx.x & (kLanesPerGrp - 1);
-  const int col = g * GroupSize + tg * 8;
-
-  float orig[8], v[8];
-  load_floats8(residual + std::size_t(row) * cols + col, orig);
-#pragma unroll
-  for (int j = 0; j < 8; ++j) v[j] = orig[j];
-  walsh_hadamard<GroupSize>(v, tg);
-  __half s_h;
-  const std::uint32_t packed = quantize_group_pack<GroupSize>(v, clip_ratio, s_h);
-  *reinterpret_cast<std::uint32_t*>(q_weight + std::size_t(row) * (cols / 2) + col / 2) = packed;
-  if (tg == 0) w_scale_nk[std::size_t(row) * groups + g] = s_h;
-
-  const float s_f = __half2float(s_h);
-  float dq[8];
-#pragma unroll
-  for (int j = 0; j < 8; ++j) {
-    const int nib = static_cast<int>((packed >> (4 * j)) & 0xFu);
-    dq[j] = float(nib >= 8 ? (nib - 16) : nib) * s_f;
-  }
-  walsh_hadamard<GroupSize>(dq, tg);
-  float* dst = residual + std::size_t(row) * cols + col;
-  reinterpret_cast<float4*>(dst)[0] = make_float4(orig[0] - dq[0], orig[1] - dq[1], orig[2] - dq[2], orig[3] - dq[3]);
-  reinterpret_cast<float4*>(dst)[1] = make_float4(orig[4] - dq[4], orig[5] - dq[5], orig[6] - dq[6], orig[7] - dq[7]);
 }
 
 template <int GroupSize>
@@ -205,7 +169,7 @@ __global__ void __launch_bounds__(256, 3)
       const int local_row = bm + lr;
       if (local_row < rows) {
         const int row = begin + local_row;
-        const int mod = find_mod(norm_a.ranges, norm_a.count, row);
+        const int mod = norm::find_mod(norm_a.ranges, norm_a.count, norm_a.row_mod, row);
         const std::size_t row_off = std::size_t(row) * cols;
         const std::size_t mod_off = std::size_t(mod) * norm_a.stride;
         mod_off_row[ri] = mod_off;
@@ -387,8 +351,8 @@ __global__ void __launch_bounds__(256, 4)
     const int row1 = begin + (v1 ? (bm + lr1) : 0);
     const std::size_t roff0 = std::size_t(row0) * cols;
     const std::size_t roff1 = std::size_t(row1) * cols;
-    if (v0) mod_off_row[0] = std::size_t(find_mod(norm_a.ranges, norm_a.count, row0)) * norm_a.stride;
-    if (v1) mod_off_row[1] = std::size_t(find_mod(norm_a.ranges, norm_a.count, row1)) * norm_a.stride;
+    if (v0) mod_off_row[0] = std::size_t(norm::find_mod(norm_a.ranges, norm_a.count, norm_a.row_mod, row0)) * norm_a.stride;
+    if (v1) mod_off_row[1] = std::size_t(norm::find_mod(norm_a.ranges, norm_a.count, norm_a.row_mod, row1)) * norm_a.stride;
 
     float sum0 = 0.f, sum1 = 0.f;
     for (int g = 0; g < num_g; ++g) {
@@ -640,7 +604,7 @@ __global__ void __launch_bounds__(kWarpsQuant * 32, 2)
   const int tg = threadIdx.x & (kLanesPerGrp - 1);
   const int groups = cols / GroupSize;
 
-  const int mod = find_mod(a.ranges, a.count, row);
+  const int mod = norm::find_mod(a.ranges, a.count, a.row_mod, row);
   const std::size_t row_off = std::size_t(row) * cols;
   const std::size_t mod_off = std::size_t(mod) * a.stride;
 
@@ -823,7 +787,8 @@ Coded quantize_norm_impl(const Norm& norm, __nv_bfloat16* x, int begin, int rows
                         norm.residual ? norm.residual->y : nullptr,
                         norm.stride,
                         norm.count,
-                        norm.ranges};
+                        norm.ranges,
+                        norm.row_mod};
     const bool has_res = norm.residual.has_value();
     const bool fused_128 = !ActS8 && grp == 128 && w.rank == 64 && w.lora_down != nullptr;
     if (grp == 256 && w.rank == 32 && w.lora_down != nullptr) {
@@ -892,6 +857,24 @@ void dispatch_residual_groups(int rows, int cols, int group, const char* op, Lau
   CUDA_CHECK(cudaGetLastError());
 }
 
+Weight layout_weight(int4::detail::Bump& bump, int rows, int cols, int rank, int group) {
+  if (group != 64 && group != 128 && group != 256)
+    throw std::runtime_error("int4: unsupported group_size " + std::to_string(group));
+  if (cols % group != 0)
+    throw std::runtime_error("int4: cols (" + std::to_string(cols) + ") must be divisible by " + std::to_string(group));
+  Weight w;
+  w.codes = bump.take<std::uint8_t>(std::size_t(rows) * (cols / 2));
+  w.w_scale = bump.take<__half>(std::size_t(cols / group) * rows);
+  w.lora_up = bump.take<__nv_bfloat16>(std::size_t(rows) * rank);
+  w.lora_down = bump.take<__nv_bfloat16>(std::size_t(rank) * cols);
+  w.smooth_scale = bump.take<__nv_bfloat16>(std::size_t(cols));
+  w.rows = rows;
+  w.cols = cols;
+  w.rank = rank;
+  w.group_size = group;
+  return w;
+}
+
 }
 
 namespace int4 {
@@ -913,32 +896,14 @@ void launch_quantize_act(const __nv_bfloat16* x, const __nv_bfloat16* smooth_sca
 }
 
 std::size_t weight_bytes(int rows, int cols, int rank, int group) {
-  if (group != 64 && group != 128 && group != 256) throw std::runtime_error("int4: unsupported group_size " + std::to_string(group));
-  if (cols % group != 0)
-    throw std::runtime_error("int4: cols (" + std::to_string(cols) + ") must be divisible by " + std::to_string(group));
-  std::size_t off = 0;
-  off = round_up(off + std::size_t(rows) * (cols / 2), std::size_t(128));
-  off = round_up(off + std::size_t(cols / group) * rows * sizeof(__half), std::size_t(128));
-  off = round_up(off + std::size_t(rows) * rank * sizeof(__nv_bfloat16), std::size_t(128));
-  off = round_up(off + std::size_t(rank) * cols * sizeof(__nv_bfloat16), std::size_t(128));
-  off = round_up(off + std::size_t(cols) * sizeof(__nv_bfloat16), std::size_t(128));
-  return off;
+  int4::detail::Bump bump{nullptr};
+  layout_weight(bump, rows, cols, rank, group);
+  return bump.off;
 }
 
 Weight place_weight(void* memory, int rows, int cols, int rank, int group) {
-  if (group != 64 && group != 128 && group != 256) throw std::runtime_error("int4: unsupported group_size " + std::to_string(group));
   int4::detail::Bump bump{static_cast<std::uint8_t*>(memory)};
-  Weight w;
-  w.codes = bump.take<std::uint8_t>(std::size_t(rows) * (cols / 2));
-  w.w_scale = bump.take<__half>(std::size_t(cols / group) * rows);
-  w.lora_up = bump.take<__nv_bfloat16>(std::size_t(rows) * rank);
-  w.lora_down = bump.take<__nv_bfloat16>(std::size_t(rank) * cols);
-  w.smooth_scale = bump.take<__nv_bfloat16>(std::size_t(cols));
-  w.rows = rows;
-  w.cols = cols;
-  w.rank = rank;
-  w.group_size = group;
-  return w;
+  return layout_weight(bump, rows, cols, rank, group);
 }
 
 void prepare_weight(const __half* w_scale_nk, const __nv_bfloat16* lora_down_raw, const __nv_bfloat16* smooth_scale,
@@ -986,13 +951,6 @@ void quantize_residual_weight(const float* residual, int rows, int cols, float c
                               __half* w_scale_nk, cudaStream_t stream, int group) {
   dispatch_residual_groups(rows, cols, group, "quantize_residual_weight", [&]<int G>(int blocks) {
     quantize_residual_weight_kernel<G><<<blocks, 256, 0, stream>>>(residual, rows, cols, clip_ratio, q_weight, w_scale_nk);
-  });
-}
-
-void quantize_residual_weight_err(float* residual, int rows, int cols, float clip_ratio, std::uint8_t* q_weight,
-                                  __half* w_scale_nk, cudaStream_t stream, int group) {
-  dispatch_residual_groups(rows, cols, group, "quantize_residual_weight_err", [&]<int G>(int blocks) {
-    quantize_residual_weight_err_kernel<G><<<blocks, 256, 0, stream>>>(residual, rows, cols, clip_ratio, q_weight, w_scale_nk);
   });
 }
 

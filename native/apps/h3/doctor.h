@@ -3,10 +3,12 @@
 #include "core/os.h"
 #include "core/parse.h"
 #include "engine/banner.h"
+#include "engine/codecopsd.h"
 #include "engine/options.h"
 #include "gpu/profile.h"
 #include "h3/engine.h"
 #include "models/common/quantize.h"
+#include "models/h3/config.h"
 #include "serve.h"
 
 #include <cuda_runtime.h>
@@ -18,7 +20,6 @@
 #include <cstdio>
 #include <filesystem>
 #include <format>
-#include <fstream>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -31,7 +32,7 @@ struct DoctorFileEntry {
 };
 
 struct DoctorReport {
-  bool cuda_ok = false, ffmpeg_ok = false, ffprobe_ok = false;
+  bool cuda_ok = false, ffmpeg_ok = false, ffprobe_ok = false, codec_gazer = false;
   int device = 0, cc = 0, driver_version = 0, runtime_version = 0;
   std::string gpu_name, support_status = "unknown", ffmpeg_version, video_vae_dec_file, image_vae_file;
   std::uint64_t vram_free_bytes = 0, vram_total_bytes = 0, ram_total_bytes = 0, ram_avail_bytes = 0;
@@ -48,12 +49,13 @@ struct DoctorReport {
 
 inline int estimate_resident_blocks(int budget_gb) {
   constexpr std::int64_t mib = 1024ll * 1024ll, block_bytes = 212ll * mib;
+  constexpr std::int64_t blocks = model::block_count;
   const std::int64_t eff = std::int64_t(budget_gb) * 1024ll * mib - 450ll * mib;
   const std::int64_t non_block = (budget_gb <= 16) ? (350ll * mib) : (1820ll * mib);
   const std::int64_t full_reserve = (budget_gb <= 18) ? (3277ll * mib) : (1536ll * mib);
-  if (non_block + 50ll * block_bytes + full_reserve <= eff) return 50;
+  if (non_block + blocks * block_bytes + full_reserve <= eff) return model::block_count;
   const std::int64_t avail = eff - non_block - (full_reserve + 2ll * block_bytes);
-  return avail <= 0 ? 0 : int(std::clamp<std::int64_t>(avail / block_bytes, 0, 50));
+  return avail <= 0 ? 0 : int(std::clamp<std::int64_t>(avail / block_bytes, 0, blocks));
 }
 
 inline std::string probe_command_line(const char* cmd) {
@@ -72,8 +74,8 @@ inline std::string probe_command_line(const char* cmd) {
 inline bool is_dir_writable(const std::filesystem::path& dir) {
   std::error_code ec;
   const auto probe = dir / (".tela_probe_" + std::to_string(os::process_id()));
-  if (std::ofstream out(probe, std::ios::binary); out.is_open()) {
-    out.close();
+  if (std::FILE* out = os::open_file_write(probe)) {
+    std::fclose(out);
     std::filesystem::remove(probe, ec);
     return true;
   }
@@ -115,6 +117,7 @@ inline DoctorReport collect_doctor_report(int device = 0, const std::filesystem:
   r.ffmpeg_version = probe_command_line("ffmpeg -version 2>&1");
   r.ffmpeg_ok = !r.ffmpeg_version.empty();
   r.ffprobe_ok = !probe_command_line("ffprobe -version 2>&1").empty();
+  r.codec_gazer = engine::has_codec_gazer();
   r.preset_path = engine::find_default_preset(os::executable_dir());
   try {
     r.act_scales_path = quant::resolve_act_scales(
@@ -171,7 +174,9 @@ inline DoctorReport collect_doctor_report(int device = 0, const std::filesystem:
   return r;
 }
 
-inline nlohmann::json doctor_to_json(const DoctorReport& r) {
+namespace doctor {
+
+inline nlohmann::json to_json(const DoctorReport& r) {
   nlohmann::json res_map = nlohmann::json::object(), ckpts = nlohmann::json::array(), keys = nlohmann::json::array();
   for (const auto& [gb, blks] : r.resident_by_gb) res_map[std::to_string(gb) + "gb"] = blks;
   for (const auto& c : r.checkpoints) ckpts.push_back({{"name", c.name}, {"format", c.tag}, {"bytes", c.bytes}});
@@ -182,13 +187,16 @@ inline nlohmann::json doctor_to_json(const DoctorReport& r) {
                {"vram_free_mb", r.vram_free_bytes >> 20}, {"vram_total_mb", r.vram_total_bytes >> 20},
                {"driver_version", r.driver_version}, {"runtime_version", r.runtime_version}, {"max_resident_blocks", res_map}}},
       {"host", {{"ram_total_mb", r.ram_total_bytes >> 20}, {"ram_avail_mb", r.ram_avail_bytes >> 20}}},
-      {"media", {{"ffmpeg", r.ffmpeg_ok}, {"ffprobe", r.ffprobe_ok}, {"version", r.ffmpeg_version}}},
+      {"media", {{"ffmpeg", r.ffmpeg_ok}, {"ffprobe", r.ffprobe_ok}, {"codec_gazer", r.codec_gazer},
+                 {"version", r.ffmpeg_version}}},
       {"assets", {{"default_preset", r.preset_path.string()}, {"act_scales", r.act_scales_path.string()}}},
       {"models", {{"dir", r.models_dir.string()}, {"checkpoints", ckpts}, {"text_encoder", r.has_text_encoder},
                   {"video_vae_enc", r.has_video_vae_enc}, {"video_vae_dec", r.has_video_vae_dec},
                   {"video_vae_dec_file", r.video_vae_dec_file}, {"image_vae", r.image_vae_file}, {"audio_vae", r.has_audio_vae}}},
       {"cache", {{"dir", r.cache_dir.string()}, {"writable", r.cache_writable}, {"keys", keys}}},
   };
+}
+
 }
 
 inline std::string format_doctor_text(const DoctorReport& r, bool is_colour) {
@@ -211,7 +219,8 @@ inline std::string format_doctor_text(const DoctorReport& r, bool is_colour) {
                                  : std::string("not detected (CUDA device unavailable)"));
   std::string res_str;
   for (std::size_t i = 0; i < r.resident_by_gb.size(); ++i)
-    res_str += (i ? std::string(sep) : std::string{}) + std::format("{}GB {}/50", r.resident_by_gb[i].first, r.resident_by_gb[i].second);
+    res_str += (i ? std::string(sep) : std::string{}) +
+               std::format("{}GB {}/{}", r.resident_by_gb[i].first, r.resident_by_gb[i].second, model::block_count);
   out += row(2, "residency", res_str);
   out += row(3, "host", r.ram_total_bytes > 0 ? std::format("{} / {} free RAM", fmt_gb(r.ram_avail_bytes), fmt_gb(r.ram_total_bytes)) : "unknown");
   out += row(4, "models",
@@ -245,12 +254,15 @@ inline std::string format_doctor_text(const DoctorReport& r, bool is_colour) {
   out += row(7, "assets", std::format("preset={}{}act_scales={}", r.preset_path.empty() ? "none" : r.preset_path.string(), sep,
                                       r.act_scales_path.empty() ? "missing" : r.act_scales_path.filename().string()));
   const std::string ff_short = r.ffmpeg_ok ? r.ffmpeg_version.substr(0, r.ffmpeg_version.find(" Copyright")) : "missing";
-  out += row(8, "media", std::format("ffmpeg={} ({}ffprobe={})", r.ffmpeg_ok ? "ok" : "missing",
-                                     r.ffmpeg_ok ? ff_short + std::string(sep) : std::string{}, r.ffprobe_ok ? "ok" : "missing"));
+  out += row(8, "media", std::format("ffmpeg={} ({}ffprobe={}{}codec_gazer={})", r.ffmpeg_ok ? "ok" : "missing",
+                                     r.ffmpeg_ok ? ff_short + std::string(sep) : std::string{},
+                                     r.ffprobe_ok ? "ok" : "missing", sep, r.codec_gazer ? "ok" : "missing"));
   return out;
 }
 
-inline int run_doctor(const std::vector<std::string>& args) {
+namespace doctor {
+
+inline int run(const std::vector<std::string>& args) {
   bool as_json = false;
   int device = 0;
   std::filesystem::path models_dir;
@@ -275,9 +287,11 @@ inline int run_doctor(const std::vector<std::string>& args) {
     }
   }
   const DoctorReport report = collect_doctor_report(device, models_dir);
-  const std::string out = as_json ? (doctor_to_json(report).dump(2) + "\n") : format_doctor_text(report, engine::has_colour(1));
+  const std::string out = as_json ? (to_json(report).dump(2) + "\n") : format_doctor_text(report, engine::has_colour(1));
   std::fwrite(out.data(), 1, out.size(), stdout);
   return report.is_healthy() ? 0 : 1;
+}
+
 }
 
 }

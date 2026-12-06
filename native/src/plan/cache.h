@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/arena.h"
+#include "core/cuda_raii.h"
 #include "core/ring.h"
 
 #include <cuda_bf16.h>
@@ -13,6 +14,12 @@
 namespace h3::plan {
 
 std::size_t host_pin_budget_bytes(std::size_t current_owned_bytes) noexcept;
+void rel_l1_accum_gpu(const float* curr, const float* prev, std::size_t count, double* out_pair, cudaStream_t stream);
+void forecast_x0_gpu(const float* prev, const float* prev2, float* out, std::size_t count, float alpha,
+                     cudaStream_t stream);
+void blend_pdd_head_gpu(const __nv_bfloat16* head_bank, const float* bias_bank, std::size_t one_w, std::size_t one_b,
+                        int start, int count, const float* host_weights, __nv_bfloat16* out_w, float* out_b,
+                        cudaStream_t stream);
 
 class ReuseCache {
  public:
@@ -21,10 +28,11 @@ class ReuseCache {
   ReuseCache(const ReuseCache&) = delete;
   ReuseCache& operator=(const ReuseCache&) = delete;
 
-  static std::size_t slot_bytes(int reusable_rows, int heads);
-  static std::size_t boundary_bytes(int reusable_rows);
+  static std::size_t slot_bytes(int reusable_rows, int heads, int head_dim);
+  static std::size_t boundary_bytes(int reusable_rows, int hidden);
 
-  void prepare(int blocks, int reusable_rows, int heads, void* slot_device, cudaStream_t compute);
+  void prepare(int blocks, int reusable_rows, int heads, int head_dim, int hidden, void* slot_device,
+               cudaStream_t compute);
   void release() noexcept;
 
   __nv_bfloat16* acquire_store(int block, cudaStream_t compute);
@@ -38,19 +46,25 @@ class ReuseCache {
   void release_load(int block, cudaStream_t compute, bool prefetch_next = true);
 
   std::size_t host_bytes() const { return pinned_ ? pinned_->size() : 0; }
-  cudaStream_t copy_stream() const { return copy_; }
+  cudaStream_t copy_stream() const { return copy_.get(); }
   std::size_t copy_bytes() const { return copy_bytes_; }
+  int heads() const noexcept { return heads_; }
+  int head_dim() const noexcept { return head_dim_; }
+  int hidden() const noexcept { return hidden_; }
 
  private:
   std::unique_ptr<Pinned> pinned_;
-  cudaStream_t copy_ = nullptr;
-  cudaEvent_t ready_ = nullptr;
-  cudaEvent_t done_ = nullptr;
-  cudaEvent_t step_sync_ = nullptr;
-  cudaEvent_t h_ready_ = nullptr;
-  cudaEvent_t h_done_ = nullptr;
+  gpu::Stream copy_;
+  gpu::Event ready_;
+  gpu::Event done_;
+  gpu::Event step_sync_;
+  gpu::Event h_ready_;
+  gpu::Event h_done_;
   std::byte* slot_ = nullptr;
   int blocks_ = 0;
+  int heads_ = 0;
+  int head_dim_ = 0;
+  int hidden_ = 0;
   std::size_t slot_bytes_ = 0, copy_bytes_ = 0, h_bytes_ = 0;
 
   std::byte* host_slot(int block) const { return pinned_->data() + std::size_t(block) * slot_bytes_; }
@@ -69,7 +83,6 @@ class ReblockCache {
   void wait_d2h(cudaStream_t compute);
   bool can_reuse(int block, int step, int sparse, int heads) const;
   void store_async(int block, int step, const std::int32_t* dev_perm, cudaStream_t compute);
-  void load_async(int block, std::int32_t* dev_perm, cudaStream_t compute);
   void load_async(int block, int step, std::int32_t* dev_perm, cudaStream_t compute);
   void sync() const;
   void release() noexcept;
@@ -81,10 +94,10 @@ class ReblockCache {
   std::unique_ptr<Pinned> pinned_;
   std::vector<int> cached_step_;
   Arena dev_stage_;
-  cudaStream_t copy_ = nullptr;
-  cudaEvent_t ready_ = nullptr;
-  cudaEvent_t done_ = nullptr;
-  cudaEvent_t d2h_done_ = nullptr;
+  gpu::Stream copy_;
+  gpu::Event ready_;
+  gpu::Event done_;
+  gpu::Event d2h_done_;
   std::size_t perm_bytes_ = 0, slot_stride_ = 0;
   int blocks_ = 0, sparse_ = 0, heads_ = 0;
   int prefetched_block_ = -1;

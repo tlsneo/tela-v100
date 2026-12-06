@@ -1,12 +1,4 @@
-// L1: one DiT block, teacher-forced on S1-01's dumps of the reference render (crush, 0.5 MP): a dumped x_in, the step's
-// curve rows and RoPE table in, our x_out out. Two references: the render as shipped (dense steps on Sage) and the same
-// render with dense attention on SDPA (S1-01's spread run). Weights as the render used them: the linears merged with Pika
-// and the Realism Slider (package 01's capture), norms and AdaLN from the checkpoint (no LoRA touches them).
-// The bar is L0's rule lifted to a block: our distance to the FP32 block oracle (tools/capture/block_oracle.py,
-// the same block in FP32 from the same input) must not exceed the reference's own. A distance between two
-// implementations is not a bar: two independent errors add, so a third implementation of the same quality sits about
-// sqrt(2) times one error from either. Every case is printed, the distance to the reference included, before the verdict.
-#include "check.h"
+#include "test_gpu_utils.h"
 #include "core/check.h"
 #include "core/safetensors.h"
 #include "engine/request.h"
@@ -25,10 +17,7 @@ namespace {
 
 using namespace h3;
 
-// Blocks with captured merged weights; per reference, its dump and the dense steps it holds.
 constexpr int tested_blocks[] = {0, 49};
-// The render as shipped (dense steps on Sage) is the reference the bar is taken from; the SDPA run gives a second input
-// and a more exact neighbour, printed for context.
 struct Reference {
   const char* name;
   const char* dump;
@@ -38,8 +27,6 @@ struct Reference {
 const Reference references[] = {{"sage", "S1-01/h5-dumps/crush05-dump/dump", {0, 1, 2, 5}, true},
                                 {"sdpa", "S1-01/h6-spread/B-sdpa/dump", {0}, false}};
 
-// The dumps hold rows in ComfyUI's packed order and the engine stores them grouped by kind; engine_row maps one
-// to the other, so each [rows, width] tensor is moved row by row on the way in and on the way out.
 template <class T>
 std::vector<T> reorder(const layout::Layout& layout, const std::vector<T>& rows, bool is_to_engine) {
   const std::size_t width = rows.size() / layout.rows;
@@ -49,16 +36,6 @@ std::vector<T> reorder(const layout::Layout& layout, const std::vector<T>& rows,
     std::memcpy(&out[is_to_engine ? engine : comfy], &rows[is_to_engine ? comfy : engine], width * sizeof(T));
   }
   return out;
-}
-
-template <class A, class B>
-double rel_l2(const std::vector<A>& got, const std::vector<B>& want) {
-  double diff = 0, norm = 0;
-  for (std::size_t i = 0; i < want.size(); ++i) {
-    const double a = float(got[i]), b = float(want[i]);
-    diff += (a - b) * (a - b), norm += b * b;
-  }
-  return std::sqrt(diff / norm);
 }
 
 template <class T>
@@ -98,9 +75,9 @@ void put_block(Heap& heap, const Safetensors& merged, const Safetensors& checkpo
 }  // namespace
 
 int main() {
-  return check::run("model_block", [] {
+  return test_gpu::run("model_block", [] {
     const std::filesystem::path tables_dump = check::data(references[0].dump);
-    const model::Request request = engine::read_request(check::data("p01/crush-05mp/request.safetensors"));
+    const model::Request request = engine::request::read(check::data("p01/crush-05mp/request.safetensors"));
     const Safetensors merged(check::data("p01/crush-05mp/weights.safetensors")), checkpoint(check::checkpoint());
 
     model::Model model;
@@ -114,7 +91,7 @@ int main() {
     model.plan = plan::open(attention);
     model::prepare(model, request, attention, 0);
     const model::Buffers& b = model.buffers;
-    plan::begin(attention, layout, model::heads, model.plan, b.plan_state, stream);
+    plan::begin(attention, layout, model::k_plan_dims, model.plan, b.plan_state, stream);
 
     std::string over;
     for (int block : tested_blocks) {
@@ -122,7 +99,6 @@ int main() {
       for (const Reference& reference : references) {
         const std::filesystem::path dumps = check::data(reference.dump);
         for (int step : reference.steps) {
-          // The step's curve rows and RoPE table are the same in both references (identical inputs at these steps).
           const std::filesystem::path at = dumps / ("step" + std::to_string(step));
           const Safetensors dump(at / ("block" + std::to_string(block) + ".safetensors"));
           const Safetensors tables(tables_dump / ("step" + std::to_string(step)) / "step.safetensors");
@@ -134,8 +110,8 @@ int main() {
           upload(b.rope, reorder(layout, check::read<__nv_bfloat16>(tables, "rope_freqs"), true));
           upload(b.h, reorder(layout, check::read<__nv_bfloat16>(dump, "x_in"), true));
 
-          model::run_block(model, {.step = step, .steps = steps, .block = block, .layout = &layout}, mod, attention, b.h,
-                           stream);
+          model::run_block(model, {.step = step, .steps = steps, .block = block, .blocks = model::block_count, .layout = &layout},
+                           mod, attention, b.h, stream);
           std::vector<__nv_bfloat16> out(std::size_t(layout.rows) * model::hidden);
           CUDA_CHECK(cudaMemcpyAsync(out.data(), b.h, out.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost, stream));
           CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -143,9 +119,9 @@ int main() {
           const Safetensors oracle_file(check::data("S2-01/oracle/" + name + ".safetensors"));
           const std::vector<float> oracle = check::read<float>(oracle_file, "x_out");
           const std::vector<__nv_bfloat16> ours = reorder(layout, out, false), theirs = check::read<__nv_bfloat16>(dump, "x_out");
-          const double error = rel_l2(ours, oracle), bar = rel_l2(theirs, oracle);
+          const double error = check::rel_l2(ours, oracle), bar = check::rel_l2(theirs, oracle);
           std::printf("block %2d  step %d  %s input  vs oracle: ours %.5f  %s %.5f   ours vs %s %.5f\n", block, step + 1,
-                      reference.name, error, reference.name, bar, reference.name, rel_l2(ours, theirs));
+                      reference.name, error, reference.name, bar, reference.name, check::rel_l2(ours, theirs));
           if (reference.is_bar && error > bar) over += std::string(over.empty() ? "" : ", ") + name;
         }
       }

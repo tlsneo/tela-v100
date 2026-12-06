@@ -1,11 +1,4 @@
-// L1: the INT8 linears on the reference render's own tensors (crush, 0.5 MP, the first dense step): each GEMM of blocks 0 and
-// 49 gets the dumped input and the merged weights the render used, and is scored against the dumped output. Two bars per
-// GEMM: on the rows the FP64 oracle checks, our error is at most the reference kernel's; and our output is within the
-// reference's own block spread of the dumped one (S1-01's spread-3090.json), widened where needed to the reference kernel's
-// own error against the oracle on that GEMM: a kernel as exact as ours cannot sit closer to the dump than the dump sits
-// to the truth, and the block spread (a block output, after the gated residual) is smaller than one GEMM's INT8 error.
-// The capture holds the weights of blocks 0 and 49 only, so block 1 is not tested.
-#include "check.h"
+#include "test_gpu_utils.h"
 #include "core/check.h"
 #include "core/safetensors.h"
 #include "int8_oracle.h"
@@ -56,9 +49,7 @@ std::vector<double> to_double(const __nv_bfloat16* row, std::int64_t cols) {
 }  // namespace
 
 int main() {
-  return check::run("kernels_linear_int8_golden", [] {
-    int devices = 0;
-    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) throw check::Skip{"no CUDA device"};
+  return test_gpu::run("kernels_linear_int8_golden", [] {
     const Safetensors ops(check::data(std::string(capture) + "/ops-step0.safetensors"));
     const Safetensors weights(check::data(std::string(capture) + "/weights.safetensors"));
     std::ifstream spread_file(check::data("S1-01/published/spread-3090.json"));
@@ -91,7 +82,6 @@ int main() {
         CUDA_CHECK(cudaDeviceSynchronize());
         const std::vector<__nv_bfloat16> ours = y.download();
 
-        // Our output against the dumped one, over every row.
         const __nv_bfloat16* theirs = bf16(golden);
         double diff = 0, norm = 0;
         for (std::size_t i = 0; i < ours.size(); ++i) {
@@ -100,7 +90,6 @@ int main() {
         }
         const double to_reference = std::sqrt(diff / norm);
 
-        // Both against the FP64 oracle on a few rows.
         std::vector<std::vector<double>> rows;
         std::vector<double> got, ref;
         for (int i = 0; i < checked_rows; ++i) {
@@ -110,9 +99,9 @@ int main() {
           for (int c = 0; c < n; ++c) got.push_back(double(__bfloat162float(ours[std::size_t(r) * n + c]))), ref.push_back(double(__bfloat162float(theirs[std::size_t(r) * n + c])));
         }
         const oracle::Products products = oracle::products(rows, reinterpret_cast<const std::int8_t*>(codes.data), reinterpret_cast<const float*>(scales.data), n, k, {});
-        const double ours_error = oracle::rel_l2(got, products.exact), reference_error = oracle::rel_l2(ref, products.exact);
+        const double ours_error = check::rel_l2(got, products.exact), reference_error = check::rel_l2(ref, products.exact);
         std::printf("  block %-2d %-4s m=%d  vs dump %.3e (spread %.1e)  oracle: ours %.3e  dump %.3e  floor %.3e\n", block, linear.name, m, to_reference, bar, ours_error,
-                    reference_error, oracle::rel_l2(products.floor, products.exact));
+                    reference_error, check::rel_l2(products.floor, products.exact));
         if (to_reference > std::max(bar, reference_error)) failures += name + ": farther from the dump than the reference's block spread and its own error\n";
         if (ours_error > reference_error) failures += name + ": our error against the oracle is above the reference kernel's\n";
       }

@@ -159,6 +159,37 @@ __global__ void trsm_panel_kernel(const T* __restrict__ a, T* __restrict__ p_t, 
   }
 }
 
+template <int Slices, bool WriteFwd, bool WriteRev>
+__device__ __forceinline__ void ozaki_split_line(const double* src, std::size_t src_stride, int len, int pad,
+                                                 double amax, double& scale_out, __half* dst_fwd, __half* dst_rev) {
+  double sc0 = 1.0, inv_sc0 = 0.0;
+  if (amax > 1e-300) {
+    const double exp_v = ceil(log2(amax));
+    sc0 = exp2(exp_v - 7.0);
+    inv_sc0 = exp2(7.0 - exp_v);
+  }
+  scale_out = sc0;
+  for (int i = 0; i < len; ++i) {
+    double rem = src[std::size_t(i) * src_stride] * inv_sc0;
+#pragma unroll
+    for (int s = 0; s < Slices; ++s) {
+      const double q = fmin(fmax(rint(rem), -128.0), 128.0);
+      const __half hq = __float2half_rn(static_cast<float>(q));
+      if constexpr (WriteFwd) dst_fwd[std::size_t(s) * pad + i] = hq;
+      if constexpr (WriteRev) dst_rev[std::size_t(Slices - 1 - s) * pad + i] = hq;
+      rem = (rem - q) * 256.0;
+    }
+  }
+  const __half hz = __float2half_rn(0.0f);
+  for (int i = len; i < pad; ++i) {
+#pragma unroll
+    for (int s = 0; s < Slices; ++s) {
+      if constexpr (WriteFwd) dst_fwd[std::size_t(s) * pad + i] = hz;
+      if constexpr (WriteRev) dst_rev[std::size_t(Slices - 1 - s) * pad + i] = hz;
+    }
+  }
+}
+
 __global__ void write_panel_and_ozaki_split_kernel(const double* __restrict__ p_t, double* __restrict__ a,
                                                    __half* __restrict__ slices_fwd, __half* __restrict__ slices_rev,
                                                    double* __restrict__ scale0, int k, int je, int jb, int m, int bs,
@@ -171,34 +202,9 @@ __global__ void write_panel_and_ozaki_split_kernel(const double* __restrict__ p_
     a[std::size_t(je + r) * k + (jb + c)] = v;
     amax = fmax(amax, fabs(v));
   }
-  double sc0 = 1.0;
-  double inv_sc0 = 0.0;
-  if (amax > 1e-300) {
-    const double exp_v = ceil(log2(amax));
-    sc0 = exp2(exp_v - 7.0);
-    inv_sc0 = exp2(7.0 - exp_v);
-  }
-  scale0[r] = sc0;
   const std::size_t row_off = std::size_t(r) * (k_ozaki_chol_slices * bs_pad);
-  for (int c = 0; c < bs; ++c) {
-    double rem = p_t[std::size_t(c) * m + r] * inv_sc0;
-#pragma unroll
-    for (int s = 0; s < k_ozaki_chol_slices; ++s) {
-      const double q = fmin(fmax(rint(rem), -128.0), 128.0);
-      const __half hq = __float2half_rn(static_cast<float>(q));
-      slices_fwd[row_off + std::size_t(s) * bs_pad + c] = hq;
-      slices_rev[row_off + std::size_t(k_ozaki_chol_slices - 1 - s) * bs_pad + c] = hq;
-      rem = (rem - q) * 256.0;
-    }
-  }
-  for (int c = bs; c < bs_pad; ++c) {
-#pragma unroll
-    for (int s = 0; s < k_ozaki_chol_slices; ++s) {
-      const __half hz = __float2half_rn(0.0f);
-      slices_fwd[row_off + std::size_t(s) * bs_pad + c] = hz;
-      slices_rev[row_off + std::size_t(k_ozaki_chol_slices - 1 - s) * bs_pad + c] = hz;
-    }
-  }
+  ozaki_split_line<k_ozaki_chol_slices, true, true>(p_t + r, std::size_t(m), bs, bs_pad, amax, scale0[r],
+                                                    slices_fwd + row_off, slices_rev + row_off);
 }
 
 __global__ void accum_tile_f64_kernel(double* __restrict__ acc, const float* __restrict__ tile, std::size_t count,
@@ -209,91 +215,33 @@ __global__ void accum_tile_f64_kernel(double* __restrict__ acc, const float* __r
   acc[idx] = overwrite ? v : (acc[idx] + v);
 }
 
-__global__ void sub_offdiag_tile_f64_kernel(double* __restrict__ a, const double* __restrict__ acc,
-                                            const float* __restrict__ tile, const double* __restrict__ scale0,
-                                            int ld_a, int je, int r0, int c0, int rm, int cm) {
+template <bool LowerTri>
+__global__ void sub_tile_f64_kernel(double* __restrict__ a, const double* __restrict__ acc,
+                                    const float* __restrict__ tile, const double* __restrict__ scale0, int ld_a,
+                                    int je, int r0, int c0, int rm, int cm) {
   const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  const std::size_t total = std::size_t(rm) * cm;
-  if (idx >= total) return;
+  if (idx >= std::size_t(rm) * cm) return;
   const int r = static_cast<int>(idx / std::size_t(cm));
   const int c = static_cast<int>(idx % std::size_t(cm));
+  if constexpr (LowerTri) {
+    if (r < c) return;
+  }
   const double sc = scale0[r0 + r] * scale0[c0 + c];
   a[std::size_t(je + r0 + r) * ld_a + (je + c0 + c)] -= sc * (acc[idx] + static_cast<double>(tile[idx]));
 }
 
-__global__ void sub_diag_tile_f64_kernel(double* __restrict__ a, const double* __restrict__ acc,
-                                         const float* __restrict__ tile, const double* __restrict__ scale0, int ld_a,
-                                         int je, int r0, int rm) {
-  const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  const std::size_t total = std::size_t(rm) * rm;
-  if (idx >= total) return;
-  const int r = static_cast<int>(idx / std::size_t(rm));
-  const int c = static_cast<int>(idx % std::size_t(rm));
-  if (r < c) return;
-  const double sc = scale0[r0 + r] * scale0[r0 + c];
-  a[std::size_t(je + r0 + r) * ld_a + (je + r0 + c)] -= sc * (acc[idx] + static_cast<double>(tile[idx]));
-}
-
-__global__ void ozaki_split_rect_rows_kernel(const double* __restrict__ a, int lda, __half* __restrict__ slices,
-                                             double* __restrict__ scale0, int m, int k_len, int k_pad) {
-  const int r = blockIdx.x * blockDim.x + threadIdx.x;
-  if (r >= m) return;
+template <bool Reverse>
+__global__ void ozaki_split_rect_kernel(const double* __restrict__ mat, std::size_t line_stride,
+                                        std::size_t elem_stride, __half* __restrict__ slices,
+                                        double* __restrict__ scale0, int lines, int k_len, int k_pad) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= lines) return;
+  const double* line = mat + std::size_t(i) * line_stride;
   double amax = 0.0;
-  for (int c = 0; c < k_len; ++c) amax = fmax(amax, fabs(a[std::size_t(r) * lda + c]));
-  double sc0 = 1.0, inv_sc0 = 0.0;
-  if (amax > 1e-300) {
-    const double exp_v = ceil(log2(amax));
-    sc0 = exp2(exp_v - 7.0);
-    inv_sc0 = exp2(7.0 - exp_v);
-  }
-  scale0[r] = sc0;
-  const std::size_t row_off = std::size_t(r) * (k_ozaki_slices * k_pad);
-  for (int c = 0; c < k_len; ++c) {
-    double rem = a[std::size_t(r) * lda + c] * inv_sc0;
-#pragma unroll
-    for (int s = 0; s < k_ozaki_slices; ++s) {
-      const double q = fmin(fmax(rint(rem), -128.0), 128.0);
-      slices[row_off + std::size_t(s) * k_pad + c] = __float2half_rn(static_cast<float>(q));
-      rem = (rem - q) * 256.0;
-    }
-  }
-  for (int c = k_len; c < k_pad; ++c) {
-#pragma unroll
-    for (int s = 0; s < k_ozaki_slices; ++s) {
-      slices[row_off + std::size_t(s) * k_pad + c] = __float2half_rn(0.0f);
-    }
-  }
-}
-
-__global__ void ozaki_split_rect_cols_kernel(const double* __restrict__ b, int ldb, __half* __restrict__ slices_rev,
-                                             double* __restrict__ scale0, int k_len, int n, int k_pad) {
-  const int c = blockIdx.x * blockDim.x + threadIdx.x;
-  if (c >= n) return;
-  double amax = 0.0;
-  for (int r = 0; r < k_len; ++r) amax = fmax(amax, fabs(b[std::size_t(r) * ldb + c]));
-  double sc0 = 1.0, inv_sc0 = 0.0;
-  if (amax > 1e-300) {
-    const double exp_v = ceil(log2(amax));
-    sc0 = exp2(exp_v - 7.0);
-    inv_sc0 = exp2(7.0 - exp_v);
-  }
-  scale0[c] = sc0;
-  const std::size_t row_off = std::size_t(c) * (k_ozaki_slices * k_pad);
-  for (int r = 0; r < k_len; ++r) {
-    double rem = b[std::size_t(r) * ldb + c] * inv_sc0;
-#pragma unroll
-    for (int s = 0; s < k_ozaki_slices; ++s) {
-      const double q = fmin(fmax(rint(rem), -128.0), 128.0);
-      slices_rev[row_off + std::size_t(k_ozaki_slices - 1 - s) * k_pad + r] = __float2half_rn(static_cast<float>(q));
-      rem = (rem - q) * 256.0;
-    }
-  }
-  for (int r = k_len; r < k_pad; ++r) {
-#pragma unroll
-    for (int s = 0; s < k_ozaki_slices; ++s) {
-      slices_rev[row_off + std::size_t(k_ozaki_slices - 1 - s) * k_pad + r] = __float2half_rn(0.0f);
-    }
-  }
+  for (int t = 0; t < k_len; ++t) amax = fmax(amax, fabs(line[std::size_t(t) * elem_stride]));
+  const std::size_t row_off = std::size_t(i) * (k_ozaki_slices * k_pad);
+  ozaki_split_line<k_ozaki_slices, !Reverse, Reverse>(line, elem_stride, k_len, k_pad, amax, scale0[i],
+                                                      slices + row_off, slices + row_off);
 }
 
 __global__ void scale_c_f64_kernel(double* __restrict__ c, int ldc, int m, int n, double beta) {
@@ -506,7 +454,7 @@ void launch_hadamard_rows(T* mat, int rows, int cols, int group_size, cudaStream
   else if (group_size == 256)
     hadamard_rows_kernel<T, 256><<<total_grps, 256, 0, stream>>>(mat, rows, cols);
   else
-    throw std::invalid_argument("hessian_gptq: unsupported hadamard group_size");
+    H3_CHECK(false, "hessian_gptq: unsupported hadamard group_size");
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -530,24 +478,15 @@ __global__ void smooth_copy_w_f32_kernel(const float* __restrict__ w, const __nv
   dst[idx] = w[idx] * __bfloat162float(smooth_bf16[col]);
 }
 
-__global__ void permute_cols_f32_kernel(const float* __restrict__ src, float* __restrict__ dst,
-                                        const int* __restrict__ group_perm, int rows, int k, int group_size) {
+template <class T>
+__global__ void permute_col_groups_kernel(const T* __restrict__ src, T* __restrict__ dst,
+                                          const int* __restrict__ group_perm, int rows, int cols, int group_cols) {
   const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= std::size_t(rows) * k) return;
-  const int r = static_cast<int>(idx / std::size_t(k));
-  const int c = static_cast<int>(idx % std::size_t(k));
-  const int sc = group_perm[c / group_size] * group_size + (c % group_size);
-  dst[idx] = src[std::size_t(r) * k + sc];
-}
-
-__global__ void permute_q_bytes_kernel(const std::uint8_t* __restrict__ src, std::uint8_t* __restrict__ dst,
-                                       const int* __restrict__ group_perm, int rows, int k_bytes, int group_bytes) {
-  const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= std::size_t(rows) * k_bytes) return;
-  const int r = static_cast<int>(idx / std::size_t(k_bytes));
-  const int c = static_cast<int>(idx % std::size_t(k_bytes));
-  const int sc = group_perm[c / group_bytes] * group_bytes + (c % group_bytes);
-  dst[idx] = src[std::size_t(r) * k_bytes + sc];
+  if (idx >= std::size_t(rows) * cols) return;
+  const int r = static_cast<int>(idx / std::size_t(cols));
+  const int c = static_cast<int>(idx % std::size_t(cols));
+  const int sc = group_perm[c / group_cols] * group_cols + (c % group_cols);
+  dst[idx] = src[std::size_t(r) * cols + sc];
 }
 
 template <class T>
@@ -564,33 +503,6 @@ __global__ void sub_f32_kernel(const float* __restrict__ a, const float* __restr
                                std::size_t count) {
   const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx < count) dst[idx] = a[idx] - b[idx];
-}
-
-__global__ void scale_cols_deflate_kernel(const float* __restrict__ src, const float* __restrict__ h_diag,
-                                          float* __restrict__ dst, int rows, int cols, float beta, bool invert) {
-  const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= std::size_t(rows) * cols) return;
-  const int c = static_cast<int>(idx % std::size_t(cols));
-  const float w = sqrtf(1.0f + beta / fmaxf(h_diag[c], 1e-6f));
-  dst[idx] = invert ? (src[idx] / w) : (src[idx] * w);
-}
-
-__global__ void balance_bf16_up_kernel(float* __restrict__ up_f32, const float* __restrict__ alpha,
-                                       __nv_bfloat16* __restrict__ up_bf16, int n, int rank) {
-  const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= std::size_t(n) * rank) return;
-  const __nv_bfloat16 b = __float2bfloat16_rn(up_f32[idx] * alpha[idx % std::size_t(rank)]);
-  up_bf16[idx] = b;
-  up_f32[idx] = __bfloat162float(b);
-}
-
-__global__ void balance_bf16_dn_kernel(float* __restrict__ dn_f32, const float* __restrict__ alpha,
-                                       __nv_bfloat16* __restrict__ dn_bf16, int rank, int k) {
-  const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (idx >= std::size_t(rank) * k) return;
-  const __nv_bfloat16 b = __float2bfloat16_rn(dn_f32[idx] / alpha[idx / std::size_t(k)]);
-  dn_bf16[idx] = b;
-  dn_f32[idx] = __bfloat162float(b);
 }
 
 template <int GroupSize>
@@ -1025,8 +937,7 @@ Engine::Engine(int max_n, int max_k, int max_rank)
       max_rank_(max_rank),
       max_q_(std::min(max_rank + 32, std::min(max_n, max_k))),
       blas_ws_bytes_(k_blas_ws_bytes) {
-  if (max_n_ <= 0 || max_k_ <= 0 || max_rank_ <= 0)
-    throw std::invalid_argument("hessian_gptq::Engine: dimensions must be positive");
+  H3_CHECK(max_n_ > 0 && max_k_ > 0 && max_rank_ > 0, "hessian_gptq::Engine: dimensions must be positive");
 
   const int max_nk = std::max(max_n_, max_k_);
   const std::size_t max_w_elems = std::size_t(max_n_) * max_k_;
@@ -1115,11 +1026,11 @@ void Engine::ozaki_syrk_sub_lower_f64(int m, int bs, double* a22_base, int ld_a,
           accum_tile_f64_kernel<<<blocks_for(cnt, k_threads), k_threads, 0, stream>>>(
               d_tile_f64_, d_tile_f32_, cnt, k_ozaki_inv_pow[d], d == k_ozaki_chol_slices - 1);
         } else if (ti > tj) {
-          sub_offdiag_tile_f64_kernel<<<blocks_for(cnt, k_threads), k_threads, 0, stream>>>(
+          sub_tile_f64_kernel<false><<<blocks_for(cnt, k_threads), k_threads, 0, stream>>>(
               a22_base, d_tile_f64_, d_tile_f32_, d_scale_a_, ld_a, je, r0, c0, rm, cm);
         } else {
-          sub_diag_tile_f64_kernel<<<blocks_for(cnt, k_threads), k_threads, 0, stream>>>(
-              a22_base, d_tile_f64_, d_tile_f32_, d_scale_a_, ld_a, je, r0, rm);
+          sub_tile_f64_kernel<true><<<blocks_for(cnt, k_threads), k_threads, 0, stream>>>(
+              a22_base, d_tile_f64_, d_tile_f32_, d_scale_a_, ld_a, je, r0, r0, rm, rm);
         }
         CUDA_CHECK(cudaGetLastError());
       }
@@ -1143,10 +1054,10 @@ void Engine::ozaki_gemm_f64(const double* a, int lda, const double* b, int ldb, 
     const int n_eff = n - c_begin;
     if (m_eff <= 0 || n_eff <= 0) continue;
 
-    ozaki_split_rect_rows_kernel<<<blocks_for(std::size_t(m_eff), k_threads), k_threads, 0, stream>>>(
-        a + kb, lda, d_slices_a_, d_scale_a_, m_eff, k_len, k_pad);
-    ozaki_split_rect_cols_kernel<<<blocks_for(std::size_t(n_eff), k_threads), k_threads, 0, stream>>>(
-        b + std::size_t(kb) * ldb + c_begin, ldb, d_slices_b_, d_scale_b_, k_len, n_eff, k_pad);
+    ozaki_split_rect_kernel<false><<<blocks_for(std::size_t(m_eff), k_threads), k_threads, 0, stream>>>(
+        a + kb, std::size_t(lda), 1, d_slices_a_, d_scale_a_, m_eff, k_len, k_pad);
+    ozaki_split_rect_kernel<true><<<blocks_for(std::size_t(n_eff), k_threads), k_threads, 0, stream>>>(
+        b + std::size_t(kb) * ldb + c_begin, 1, std::size_t(ldb), d_slices_b_, d_scale_b_, n_eff, k_len, k_pad);
     CUDA_CHECK(cudaGetLastError());
 
     const int row_stride = k_ozaki_slices * k_pad;
@@ -1179,17 +1090,17 @@ void Engine::ozaki_gemm_f64(const double* a, int lda, const double* b, int ldb, 
 
 CholeskyResult Engine::cholesky_lower_f64(const double* h_dev, double* l_dev, int k, double base_damping,
                                           cudaStream_t stream) {
-  if (!h_dev || !l_dev || k <= 0 || k > max_k_)
-    throw std::invalid_argument("hessian_gptq::cholesky_lower_f64: invalid arguments");
+  H3_CHECK(h_dev && l_dev && k > 0 && k <= max_k_, "hessian_gptq::cholesky_lower_f64: invalid arguments");
 
   diag_mean_f64_kernel<<<1, k_threads, 0, stream>>>(h_dev, k, d_scalar_f64_);
   CUDA_CHECK(cudaGetLastError());
 
-  static constexpr double k_retry_mult[5] = {1.0, 3.0, 10.0, 30.0, 100.0};
+  static constexpr double k_retry_mult[8] = {1.0, 3.0, 10.0, 30.0, 100.0, 300.0, 1000.0, 3000.0};
+  static constexpr double k_zero_retry_damp[8] = {0.0, 1e-4, 1e-3, 1e-2, 5e-2, 2.5e-1, 1.0, 3.0};
   const double start_damp = (base_damping >= 0.0) ? base_damping : 0.01;
 
-  for (int attempt = 0; attempt < 5; ++attempt) {
-    const double damp = (start_damp == 0.0 && attempt > 0) ? (1e-6 * k_retry_mult[attempt]) : (start_damp * k_retry_mult[attempt]);
+  for (int attempt = 0; attempt < 8; ++attempt) {
+    const double damp = (start_damp == 0.0) ? k_zero_retry_damp[attempt] : (start_damp * k_retry_mult[attempt]);
     copy_add_diag_f64_kernel<<<blocks_for(std::size_t(k) * k, k_threads), k_threads, 0, stream>>>(
         h_dev, l_dev, k, damp, d_scalar_f64_);
     CUDA_CHECK(cudaMemsetAsync(d_failed_, 0, sizeof(int), stream));
@@ -1221,7 +1132,7 @@ CholeskyResult Engine::cholesky_lower_f64(const double* h_dev, double* l_dev, in
     if (h_failed == 0) {
       zero_upper_strict_f64_kernel<<<blocks_for(std::size_t(k) * k, k_threads), k_threads, 0, stream>>>(l_dev, k);
       CUDA_CHECK(cudaGetLastError());
-      return CholeskyResult{.damping_used = damp, .rel_residual = 0.0};
+      return CholeskyResult{.damping_used = damp};
     }
   }
   throw std::runtime_error("hessian_gptq::cholesky_lower_f64: matrix not SPD after damping retries");
@@ -1229,8 +1140,7 @@ CholeskyResult Engine::cholesky_lower_f64(const double* h_dev, double* l_dev, in
 
 CholeskyResult Engine::cholesky_upper_ul_f64(const double* h_dev, double* u_dev, int k, double base_damping,
                                              cudaStream_t stream) {
-  if (!h_dev || !u_dev || k <= 0 || k > max_k_)
-    throw std::invalid_argument("hessian_gptq::cholesky_upper_ul_f64: invalid arguments");
+  H3_CHECK(h_dev && u_dev && k > 0 && k <= max_k_, "hessian_gptq::cholesky_upper_ul_f64: invalid arguments");
   double* rev_h = (h_dev == d_mat0_f64_) ? d_mat1_f64_ : d_mat0_f64_;
   double* l_rev = (rev_h == d_mat1_f64_) ? d_mat0_f64_ : d_mat1_f64_;
   reverse_sym_kernel<double><<<blocks_for(std::size_t(k) * k, k_threads), k_threads, 0, stream>>>(h_dev, rev_h, k);
@@ -1250,8 +1160,7 @@ CholeskyResult Engine::cholesky_upper_ul_f64(const double* h_dev, double* u_dev,
 }
 
 void Engine::trtri_upper_f64(double* u_inout, int k, cudaStream_t stream) {
-  if (!u_inout || k <= 0 || k > max_k_)
-    throw std::invalid_argument("hessian_gptq::trtri_upper_f64: invalid arguments");
+  H3_CHECK(u_inout && k > 0 && k <= max_k_, "hessian_gptq::trtri_upper_f64: invalid arguments");
   const int diag_blocks = div_up(k, k_chol_block);
   trtri_diag_blocks_upper_kernel<double><<<diag_blocks, k_chol_block, 0, stream>>>(u_inout, k);
   CUDA_CHECK(cudaGetLastError());
@@ -1325,8 +1234,7 @@ bool Engine::factor_ul_inv_f32(const float* h_damped_f32, float* u_out_f32, floa
 
 void Engine::invert_spd_f64(const double* h_dev, double* hinv_dev, double* l_out, int k, double base_damping,
                             CholeskyResult& info, cudaStream_t stream) {
-  if (!h_dev || !hinv_dev || k <= 0 || k > max_k_)
-    throw std::invalid_argument("hessian_gptq::invert_spd_f64: invalid arguments");
+  H3_CHECK(h_dev && hinv_dev && k > 0 && k <= max_k_, "hessian_gptq::invert_spd_f64: invalid arguments");
   info = cholesky_lower_f64(h_dev, d_mat0_f64_, k, base_damping, stream);
   if (l_out) {
     CUDA_CHECK(cudaMemcpyAsync(l_out, d_mat0_f64_, std::size_t(k) * k * sizeof(double), cudaMemcpyDeviceToDevice, stream));
@@ -1345,8 +1253,8 @@ void Engine::invert_spd_f64(const double* h_dev, double* hinv_dev, double* l_out
 
 double Engine::residual_cholesky_lower_f64(const double* h_damped_dev, const double* l_dev, int k,
                                            cudaStream_t stream) {
-  if (l_dev == d_mat0_f64_ || l_dev == d_mat1_f64_)
-    throw std::invalid_argument("hessian_gptq::residual_cholesky_lower_f64: l_dev must not alias internal scratch");
+  H3_CHECK(l_dev != d_mat0_f64_ && l_dev != d_mat1_f64_,
+           "hessian_gptq::residual_cholesky_lower_f64: l_dev must not alias internal scratch");
   const dim3 blk(16, 16);
   const dim3 grd(div_up(k, 16), div_up(k, 16));
   transpose_kernel<double><<<grd, blk, 0, stream>>>(l_dev, d_mat0_f64_, k, k);
@@ -1376,110 +1284,59 @@ double Engine::residual_inverse_f64(const double* h_damped_dev, const double* hi
   return std::sqrt(sq) / std::sqrt(double(k));
 }
 
-void Engine::orthonormalize_f32(const float* m_in, int rows, int q, float* q_out, cudaStream_t stream) {
-  sgemm_rm(true, false, q, q, rows, 1.0f, m_in, q, m_in, q, 0.0f, d_svd_small_, q, false, d_blas_ws_, blas_ws_bytes_,
-           stream);
-  std::vector<float> h_gram(std::size_t(q) * q), h_t;
-  CUDA_CHECK(cudaMemcpyAsync(h_gram.data(), d_svd_small_, h_gram.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
-  gpu::sync_download(stream);
-
-  std::vector<double> a, v, evals;
-  calib::gram_inv_sqrt_f32(h_gram, a, v, evals, h_t, q, true, 1e-11, 25);
-  CUDA_CHECK(cudaMemcpyAsync(d_svd_small_, h_t.data(), h_t.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
-  sgemm_rm(false, false, rows, q, q, 1.0f, m_in, q, d_svd_small_, q, 0.0f, q_out, q, false, d_blas_ws_, blas_ws_bytes_,
-           stream);
-}
-
 void Engine::run_hsvd_rp(const float* target_rp, const float* u_r_f32, const float* hinv_f32, int n, int k, int rank,
-                         int group_size, const int* group_inv_perm_dev, bool use_hadamard, float act_noise_beta,
-                         const float* h_diag_rp, __nv_bfloat16* up_bf16, __nv_bfloat16* dn_bf16, float* up_f32,
-                         float* dn_rp_f32, int niter, int oversample, std::uint64_t seed, cudaStream_t stream) {
+                         int group_size, const int* group_inv_perm_dev, bool use_hadamard, __nv_bfloat16* up_bf16,
+                         __nv_bfloat16* dn_bf16, float* up_f32, float* dn_rp_f32, int niter, int oversample,
+                         std::uint64_t seed, cudaStream_t stream) {
   const int q = std::min(rank + oversample, std::min(n, k));
-  const float* eff_target = target_rp;
-  if (act_noise_beta > 0.0f && h_diag_rp) {
-    scale_cols_deflate_kernel<<<blocks_for(std::size_t(n) * k, k_threads), k_threads, 0, stream>>>(
-        target_rp, h_diag_rp, d_res_rp_, n, k, act_noise_beta, false);
-    CUDA_CHECK(cudaGetLastError());
-    eff_target = d_res_rp_;
-  }
 
   const std::size_t omega_cnt = std::size_t(k) * q;
   calib::fill_gaussian_f32_kernel<<<blocks_for((omega_cnt + 1) / 2, k_threads), k_threads, 0, stream>>>(
       d_svd_r_, omega_cnt, 0x9e3779b97f4a7c15ull * (seed + 1));
   CUDA_CHECK(cudaGetLastError());
 
-  sgemm_rm(false, false, k, q, k, 1.0f, u_r_f32, k, d_svd_r_, q, 0.0f, d_svd_tmp_, q, true, d_blas_ws_,
-           blas_ws_bytes_, stream);
-  sgemm_rm(false, false, n, q, k, 1.0f, eff_target, k, d_svd_tmp_, q, 0.0f, d_svd_y_, q, true, d_blas_ws_,
-           blas_ws_bytes_, stream);
-  orthonormalize_f32(d_svd_y_, n, q, d_svd_q_, stream);
+  calib::SvdBuffers svd{.d_r = d_svd_r_,
+                        .d_y = d_svd_y_,
+                        .d_q = d_svd_q_,
+                        .d_z = d_svd_z_,
+                        .d_b = d_svd_b_,
+                        .d_gram = d_svd_small_,
+                        .d_u_sc = d_svd_small_ + std::size_t(q) * q,
+                        .d_v_sc = d_svd_small_ + std::size_t(q) * q + std::size_t(q) * rank,
+                        .d_blas_ws = d_blas_ws_,
+                        .blas_ws_bytes = blas_ws_bytes_};
+  constexpr calib::SvdOptions k_opt{.try_cholesky = true,
+                                    .chol_rel_cutoff = 1e-11,
+                                    .jacobi_sweeps = 25,
+                                    .extra_reorth = false,
+                                    .factor_tf32 = true};
+  calib::randomized_svd_op_f32(
+      n, k, rank, q, niter, svd, k_opt, up_f32, d_svd_tmp_,
+      [&](const float* x, float* y) {
+        sgemm_rm(false, false, k, q, k, 1.0f, u_r_f32, k, x, q, 0.0f, d_svd_tmp_, q, true, d_blas_ws_, blas_ws_bytes_,
+                 stream);
+        sgemm_rm(false, false, n, q, k, 1.0f, target_rp, k, d_svd_tmp_, q, 0.0f, y, q, true, d_blas_ws_, blas_ws_bytes_,
+                 stream);
+      },
+      [&](const float* q_mat, float* z) {
+        sgemm_rm(true, false, k, q, n, 1.0f, target_rp, k, q_mat, q, 0.0f, d_svd_tmp_, q, true, d_blas_ws_,
+                 blas_ws_bytes_, stream);
+        sgemm_rm(true, false, k, q, k, 1.0f, u_r_f32, k, d_svd_tmp_, q, 0.0f, z, q, true, d_blas_ws_, blas_ws_bytes_,
+                 stream);
+      },
+      [&](const float* q_mat, float* b_out) {
+        sgemm_rm(true, false, q, k, n, 1.0f, q_mat, q, target_rp, k, 0.0f, d_svd_tmp_, k, true, d_blas_ws_,
+                 blas_ws_bytes_, stream);
+        sgemm_rm(false, false, q, k, k, 1.0f, d_svd_tmp_, k, u_r_f32, k, 0.0f, b_out, k, true, d_blas_ws_,
+                 blas_ws_bytes_, stream);
+      },
+      stream);
 
-  for (int it = 0; it < niter; ++it) {
-    sgemm_rm(true, false, k, q, n, 1.0f, eff_target, k, d_svd_q_, q, 0.0f, d_svd_tmp_, q, true, d_blas_ws_,
-             blas_ws_bytes_, stream);
-    sgemm_rm(true, false, k, q, k, 1.0f, u_r_f32, k, d_svd_tmp_, q, 0.0f, d_svd_z_, q, true, d_blas_ws_,
-             blas_ws_bytes_, stream);
-    orthonormalize_f32(d_svd_z_, k, q, d_svd_r_, stream);
-
-    sgemm_rm(false, false, k, q, k, 1.0f, u_r_f32, k, d_svd_r_, q, 0.0f, d_svd_tmp_, q, true, d_blas_ws_,
-             blas_ws_bytes_, stream);
-    sgemm_rm(false, false, n, q, k, 1.0f, eff_target, k, d_svd_tmp_, q, 0.0f, d_svd_y_, q, true, d_blas_ws_,
-             blas_ws_bytes_, stream);
-    orthonormalize_f32(d_svd_y_, n, q, d_svd_q_, stream);
-  }
-
-  sgemm_rm(true, false, q, k, n, 1.0f, d_svd_q_, q, eff_target, k, 0.0f, d_svd_tmp_, k, true, d_blas_ws_,
-           blas_ws_bytes_, stream);
-  sgemm_rm(false, false, q, k, k, 1.0f, d_svd_tmp_, k, u_r_f32, k, 0.0f, d_svd_b_, k, true, d_blas_ws_,
-           blas_ws_bytes_, stream);
-
-  sgemm_rm(false, true, q, q, k, 1.0f, d_svd_b_, k, d_svd_b_, k, 0.0f, d_svd_small_, q, false, d_blas_ws_,
-           blas_ws_bytes_, stream);
-  std::vector<float> h_gram(std::size_t(q) * q);
-  CUDA_CHECK(cudaMemcpyAsync(h_gram.data(), d_svd_small_, h_gram.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
-  gpu::sync_download(stream);
-
-  std::vector<double> a(std::size_t(q) * q), v, evals;
-  for (int i = 0; i < q; ++i)
-    for (int j = 0; j < q; ++j)
-      a[std::size_t(i) * q + j] = 0.5 * (double(h_gram[std::size_t(i) * q + j]) + double(h_gram[std::size_t(j) * q + i]));
-  calib::jacobi_sym_f64(a, v, evals, q);
-
-  std::vector<int> order(static_cast<std::size_t>(q));
-  std::iota(order.begin(), order.end(), 0);
-  std::sort(order.begin(), order.end(), [&](int i, int j) { return evals[i] > evals[j]; });
-
-  std::vector<float> h_u_sc(std::size_t(q) * rank), h_v_sc(std::size_t(rank) * q);
-  for (int r = 0; r < rank; ++r) {
-    const int idx = order[r];
-    const double sv = std::sqrt(std::max(evals[idx], 0.0));
-    const double sq = std::sqrt(sv);
-    const double inv_sq = sv > 1e-12 ? (1.0 / sq) : 0.0;
-    for (int j = 0; j < q; ++j) {
-      h_u_sc[std::size_t(j) * rank + r] = static_cast<float>(v[std::size_t(j) * q + idx] * sq);
-      h_v_sc[std::size_t(r) * q + j] = static_cast<float>(v[std::size_t(j) * q + idx] * inv_sq);
-    }
-  }
-  float* d_u_sc = d_svd_small_ + std::size_t(q) * q;
-  float* d_v_sc = d_u_sc + std::size_t(q) * rank;
-  CUDA_CHECK(cudaMemcpyAsync(d_u_sc, h_u_sc.data(), h_u_sc.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
-  CUDA_CHECK(cudaMemcpyAsync(d_v_sc, h_v_sc.data(), h_v_sc.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
-
-  sgemm_rm(false, false, n, rank, q, 1.0f, d_svd_q_, q, d_u_sc, rank, 0.0f, up_f32, rank, true, d_blas_ws_,
-           blas_ws_bytes_, stream);
-  sgemm_rm(false, false, rank, k, q, 1.0f, d_v_sc, q, d_svd_b_, k, 0.0f, d_svd_tmp_, k, true, d_blas_ws_,
-           blas_ws_bytes_, stream);
   sgemm_rm(false, false, rank, k, k, 1.0f, d_svd_tmp_, k, hinv_f32, k, 0.0f, dn_rp_f32, k, true, d_blas_ws_,
            blas_ws_bytes_, stream);
 
-  if (act_noise_beta > 0.0f && h_diag_rp) {
-    scale_cols_deflate_kernel<<<blocks_for(std::size_t(rank) * k, k_threads), k_threads, 0, stream>>>(
-        dn_rp_f32, h_diag_rp, dn_rp_f32, rank, k, act_noise_beta, true);
-    CUDA_CHECK(cudaGetLastError());
-  }
-
   if (group_inv_perm_dev) {
-    permute_cols_f32_kernel<<<blocks_for(std::size_t(rank) * k, k_threads), k_threads, 0, stream>>>(
+    permute_col_groups_kernel<float><<<blocks_for(std::size_t(rank) * k, k_threads), k_threads, 0, stream>>>(
         dn_rp_f32, d_dn_f32_, group_inv_perm_dev, rank, k, group_size);
     CUDA_CHECK(cudaGetLastError());
   } else {
@@ -1488,16 +1345,11 @@ void Engine::run_hsvd_rp(const float* target_rp, const float* u_r_f32, const flo
   }
   if (use_hadamard) launch_hadamard_rows<float>(d_dn_f32_, rank, k, group_size, stream);
 
-  calib::factor_norms_f32_kernel<true><<<rank, k_threads, 0, stream>>>(up_f32, d_dn_f32_, d_rnorm_, n, k, rank);
-  balance_bf16_up_kernel<<<blocks_for(std::size_t(n) * rank, k_threads), k_threads, 0, stream>>>(
-      up_f32, d_rnorm_, up_bf16, n, rank);
-  balance_bf16_dn_kernel<<<blocks_for(std::size_t(rank) * k, k_threads), k_threads, 0, stream>>>(
-      d_dn_f32_, d_rnorm_, dn_bf16, rank, k);
-  CUDA_CHECK(cudaGetLastError());
+  calib::balance_bf16_factors<true>(up_f32, d_dn_f32_, d_rnorm_, up_bf16, dn_bf16, n, k, rank, true, stream);
 
   if (use_hadamard) launch_hadamard_rows<float>(d_dn_f32_, rank, k, group_size, stream);
   if (group_inv_perm_dev) {
-    permute_cols_f32_kernel<<<blocks_for(std::size_t(rank) * k, k_threads), k_threads, 0, stream>>>(
+    permute_col_groups_kernel<float><<<blocks_for(std::size_t(rank) * k, k_threads), k_threads, 0, stream>>>(
         d_dn_f32_, dn_rp_f32, d_perm_, rank, k, group_size);
     CUDA_CHECK(cudaGetLastError());
   } else {
@@ -1520,9 +1372,9 @@ double Engine::eval_hessian_rel_err_rp(const float* diff_rp, const float* u_r_f3
   return std::sqrt(sq) / std::max(ref_norm, 1e-12);
 }
 
-CholeskyResult Engine::prepare_hessian_and_w(const float* w_dev, const __nv_bfloat16* x_rms_dev, const double* h_dev,
-                                             int n, int k, int grp, double damping, float smooth_alpha, bool use_smooth,
-                                             bool hadamard, bool group_actorder, cudaStream_t stream) {
+void Engine::prepare_hessian_and_w(const float* w_dev, const __nv_bfloat16* x_rms_dev, const double* h_dev, int n,
+                                   int k, int grp, double damping, float smooth_alpha, bool use_smooth, bool hadamard,
+                                   bool group_actorder, cudaStream_t stream) {
   auto* h0_f32 = reinterpret_cast<float*>(d_mat0_f64_);
   auto* h1_f32 = reinterpret_cast<float*>(d_mat1_f64_);
   const int ng = k / grp;
@@ -1566,12 +1418,11 @@ CholeskyResult Engine::prepare_hessian_and_w(const float* w_dev, const __nv_bflo
     h_use_f32 = h1_f32;
   }
 
-  CholeskyResult chol_info{.damping_used = 0.0, .rel_residual = 0.0};
   if (!factor_ul_inv_f32(h_use_f32, d_u_f32_, d_hinv_f32_, k, stream)) {
     double* h_f64_dst = (h_use_f32 == h0_f32) ? d_mat1_f64_ : d_mat0_f64_;
     cast_kernel<float, double><<<blocks_for(std::size_t(k) * k, k_threads), k_threads, 0, stream>>>(
         h_use_f32, h_f64_dst, std::size_t(k) * k);
-    chol_info = cholesky_upper_ul_f64(h_f64_dst, d_mat0_f64_, k, 0.0, stream);
+    cholesky_upper_ul_f64(h_f64_dst, d_mat0_f64_, k, 0.0, stream);
     cast_kernel<double, float><<<blocks_for(std::size_t(k) * k, k_threads), k_threads, 0, stream>>>(
         d_mat0_f64_, d_u_f32_, std::size_t(k) * k);
     trtri_upper_f64(d_mat0_f64_, k, stream);
@@ -1584,48 +1435,61 @@ CholeskyResult Engine::prepare_hessian_and_w(const float* w_dev, const __nv_bflo
       w_dev, d_smooth_bf16_, d_res_rp_, n, k);
   if (hadamard) launch_hadamard_rows<float>(d_res_rp_, n, k, grp, stream);
   if (group_actorder) {
-    permute_cols_f32_kernel<<<blocks_for(std::size_t(n) * k, k_threads), k_threads, 0, stream>>>(
+    permute_col_groups_kernel<float><<<blocks_for(std::size_t(n) * k, k_threads), k_threads, 0, stream>>>(
         d_res_rp_, d_w_rp_, d_perm_, n, k, grp);
   } else {
     CUDA_CHECK(cudaMemcpyAsync(d_w_rp_, d_res_rp_, std::size_t(n) * k * sizeof(float), cudaMemcpyDeviceToDevice, stream));
   }
   CUDA_CHECK(cudaGetLastError());
-  return chol_info;
 }
 
-Int4LayerOut Engine::calibrate_int4_layer(const float* w_dev, const __nv_bfloat16* x_rms_dev, const double* h_dev, int n,
-                                          int k, const Int4Config& cfg, cudaStream_t stream) {
-  if (!w_dev || !x_rms_dev || !h_dev || n <= 0 || k <= 0 || n > max_n_ || k > max_k_)
-    throw std::invalid_argument("hessian_gptq::calibrate_int4_layer: invalid args");
-  const int grp = cfg.group_size;
-  if (grp != 64 && grp != 128 && grp != 256)
-    throw std::invalid_argument("hessian_gptq::calibrate_int4_layer: unsupported group_size");
-  if (k % grp != 0) throw std::invalid_argument("hessian_gptq::calibrate_int4_layer: k not divisible by group_size");
-  if (cfg.rank < 0 || cfg.rank > max_rank_)
-    throw std::invalid_argument("hessian_gptq::calibrate_int4_layer: rank out of bounds");
-  if (cfg.clip_ratios.empty() || static_cast<int>(cfg.clip_ratios.size()) > k_max_clip_ratios)
-    throw std::invalid_argument("hessian_gptq::calibrate_int4_layer: invalid clip_ratios");
-
-  const int ng = k / grp;
-  CUDA_CHECK(cudaMemcpyAsync(d_clip_ratios_, cfg.clip_ratios.data(), cfg.clip_ratios.size() * sizeof(float),
-                             cudaMemcpyHostToDevice, stream));
-
-  const CholeskyResult chol_info = prepare_hessian_and_w(w_dev, x_rms_dev, h_dev, n, k, grp, cfg.damping,
-                                                         cfg.smooth_alpha, true, true, cfg.group_actorder, stream);
-
+double Engine::compute_ref_norm_rp(int n, int k, float* w_amax_out, cudaStream_t stream) {
   sgemm_rm(false, false, n, k, k, 1.0f, d_w_rp_, k, d_u_f32_, k, 0.0f, d_res_rp_, k, true, d_blas_ws_, blas_ws_bytes_,
            stream);
   const int red_blocks = std::min(1024, static_cast<int>(blocks_for(std::size_t(n) * k, k_threads)));
   CUDA_CHECK(cudaMemsetAsync(d_scalar_f64_, 0, sizeof(double), stream));
   frob_norm_sq_kernel<float><<<red_blocks, k_threads, 0, stream>>>(d_res_rp_, std::size_t(n) * k, d_scalar_f64_);
+  if (w_amax_out) {
+    CUDA_CHECK(cudaMemsetAsync(d_failed_, 0, sizeof(float), stream));
+    amax_f32_kernel<<<red_blocks, k_threads, 0, stream>>>(d_w_rp_, std::size_t(n) * k,
+                                                          reinterpret_cast<float*>(d_failed_));
+  }
   CUDA_CHECK(cudaGetLastError());
   double ref_sq = 0.0;
   CUDA_CHECK(cudaMemcpyAsync(&ref_sq, d_scalar_f64_, sizeof(double), cudaMemcpyDeviceToHost, stream));
+  if (w_amax_out) CUDA_CHECK(cudaMemcpyAsync(w_amax_out, d_failed_, sizeof(float), cudaMemcpyDeviceToHost, stream));
   gpu::sync_download(stream);
-  const double ref_norm = std::max(std::sqrt(ref_sq), 1e-12);
+  return std::max(std::sqrt(ref_sq), 1e-12);
+}
+
+std::vector<__nv_bfloat16> Engine::download_smooth_scale(int k, cudaStream_t stream) {
+  std::vector<__nv_bfloat16> out(static_cast<std::size_t>(k));
+  CUDA_CHECK(cudaMemcpyAsync(out.data(), d_smooth_bf16_, out.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost,
+                             stream));
+  gpu::sync_download(stream);
+  return out;
+}
+
+Int4LayerOut Engine::calibrate_int4_layer(const float* w_dev, const __nv_bfloat16* x_rms_dev, const double* h_dev, int n,
+                                          int k, const Int4Config& cfg, cudaStream_t stream) {
+  H3_CHECK(w_dev && x_rms_dev && h_dev && n > 0 && k > 0 && n <= max_n_ && k <= max_k_,
+           "hessian_gptq::calibrate_int4_layer: invalid args");
+  const int grp = cfg.group_size;
+  H3_CHECK(grp == 64 || grp == 128 || grp == 256, "hessian_gptq::calibrate_int4_layer: unsupported group_size");
+  H3_CHECK(k % grp == 0, "hessian_gptq::calibrate_int4_layer: k not divisible by group_size");
+  H3_CHECK(cfg.rank >= 0 && cfg.rank <= max_rank_, "hessian_gptq::calibrate_int4_layer: rank out of bounds");
+  H3_CHECK(!cfg.clip_ratios.empty() && static_cast<int>(cfg.clip_ratios.size()) <= k_max_clip_ratios,
+           "hessian_gptq::calibrate_int4_layer: invalid clip_ratios");
+
+  const int ng = k / grp;
+  CUDA_CHECK(cudaMemcpyAsync(d_clip_ratios_, cfg.clip_ratios.data(), cfg.clip_ratios.size() * sizeof(float),
+                             cudaMemcpyHostToDevice, stream));
+
+  prepare_hessian_and_w(w_dev, x_rms_dev, h_dev, n, k, grp, cfg.damping, cfg.smooth_alpha, true, true,
+                        cfg.group_actorder, stream);
+  const double ref_norm = compute_ref_norm_rp(n, k, nullptr, stream);
 
   Int4LayerOut out;
-  out.damping_used = cfg.damping + chol_info.damping_used;
   out.baseline_rtn_rel_err = -1.0;
 
   if (cfg.compute_baseline) {
@@ -1637,11 +1501,10 @@ Int4LayerOut Engine::calibrate_int4_layer(const float* w_dev, const __nv_bfloat1
   }
 
   const int* inv_perm_ptr = cfg.group_actorder ? d_inv_perm_ : nullptr;
-  const float deflate_beta = cfg.deflated_svd ? cfg.deflated_act_beta : 0.0f;
 
   if (cfg.rank > 0) {
-    run_hsvd_rp(d_w_rp_, d_u_f32_, d_hinv_f32_, n, k, cfg.rank, grp, inv_perm_ptr, true, deflate_beta, d_h_diag_,
-                d_up_bf16_, d_dn_bf16_, d_up_f32_, d_dn_rp_f32_, 3, 12, 0, stream);
+    run_hsvd_rp(d_w_rp_, d_u_f32_, d_hinv_f32_, n, k, cfg.rank, grp, inv_perm_ptr, true, d_up_bf16_, d_dn_bf16_,
+                d_up_f32_, d_dn_rp_f32_, 3, 12, 0, stream);
   }
 
   double best_err = std::numeric_limits<double>::infinity();
@@ -1683,8 +1546,8 @@ Int4LayerOut Engine::calibrate_int4_layer(const float* w_dev, const __nv_bfloat1
     CUDA_CHECK(cudaGetLastError());
 
     if (cfg.rank > 0) {
-      run_hsvd_rp(d_dq_rp_, d_u_f32_, d_hinv_f32_, n, k, cfg.rank, grp, inv_perm_ptr, true, deflate_beta, d_h_diag_,
-                  d_up_bf16_, d_dn_bf16_, d_up_f32_, d_dn_rp_f32_, 3, 12, std::uint64_t(it + 1), stream);
+      run_hsvd_rp(d_dq_rp_, d_u_f32_, d_hinv_f32_, n, k, cfg.rank, grp, inv_perm_ptr, true, d_up_bf16_, d_dn_bf16_,
+                  d_up_f32_, d_dn_rp_f32_, 3, 12, std::uint64_t(it + 1), stream);
       sgemm_rm(false, false, n, k, cfg.rank, -1.0f, d_up_f32_, cfg.rank, d_dn_rp_f32_, k, 1.0f, d_dq_rp_, k, true,
                d_blas_ws_, blas_ws_bytes_, stream);
     }
@@ -1695,7 +1558,7 @@ Int4LayerOut Engine::calibrate_int4_layer(const float* w_dev, const __nv_bfloat1
     if (err < best_err) {
       best_err = err;
       if (cfg.group_actorder) {
-        permute_q_bytes_kernel<<<blocks_for(std::size_t(n) * (k / 2), k_threads), k_threads, 0, stream>>>(
+        permute_col_groups_kernel<std::uint8_t><<<blocks_for(std::size_t(n) * (k / 2), k_threads), k_threads, 0, stream>>>(
             d_q_rp_, d_q_out_, d_inv_perm_, n, k / 2, grp / 2);
         permute_scales_kernel<__half><<<blocks_for(std::size_t(n) * ng, k_threads), k_threads, 0, stream>>>(
             d_ws_rp_, d_ws_out_, d_inv_perm_, n, ng);
@@ -1719,44 +1582,25 @@ Int4LayerOut Engine::calibrate_int4_layer(const float* w_dev, const __nv_bfloat1
   out.w_scale = std::move(best_ws);
   out.lora_up = std::move(best_up);
   out.lora_down = std::move(best_dn);
-  out.smooth_scale.resize(std::size_t(k));
-  CUDA_CHECK(cudaMemcpyAsync(out.smooth_scale.data(), d_smooth_bf16_, out.smooth_scale.size() * sizeof(__nv_bfloat16),
-                             cudaMemcpyDeviceToHost, stream));
-  gpu::sync_download(stream);
+  out.smooth_scale = download_smooth_scale(k, stream);
   out.final_rel_err = best_err;
   return out;
 }
 
 Nvfp4LayerOut Engine::calibrate_nvfp4_layer(const float* w_dev, const __nv_bfloat16* x_rms_dev, const double* h_dev,
                                             int n, int k, const Nvfp4Config& cfg, cudaStream_t stream) {
-  if (!w_dev || !h_dev || n <= 0 || k <= 0 || n > max_n_ || k > max_k_)
-    throw std::invalid_argument("hessian_gptq::calibrate_nvfp4_layer: invalid args");
-  if (k % 16 != 0) throw std::invalid_argument("hessian_gptq::calibrate_nvfp4_layer: k not divisible by 16");
-  if (cfg.use_smooth && !x_rms_dev)
-    throw std::invalid_argument("hessian_gptq::calibrate_nvfp4_layer: use_smooth requires x_rms_dev");
+  H3_CHECK(w_dev && h_dev && n > 0 && k > 0 && n <= max_n_ && k <= max_k_,
+           "hessian_gptq::calibrate_nvfp4_layer: invalid args");
+  H3_CHECK(k % 16 == 0, "hessian_gptq::calibrate_nvfp4_layer: k not divisible by 16");
+  H3_CHECK(!cfg.use_smooth || x_rms_dev, "hessian_gptq::calibrate_nvfp4_layer: use_smooth requires x_rms_dev");
 
   const int nb = k / 16;
-  const CholeskyResult chol_info =
-      prepare_hessian_and_w(w_dev, x_rms_dev, h_dev, n, k, 16, cfg.damping, cfg.smooth_alpha, cfg.use_smooth,
-                            cfg.hadamard16, cfg.group_actorder, stream);
-
-  sgemm_rm(false, false, n, k, k, 1.0f, d_w_rp_, k, d_u_f32_, k, 0.0f, d_res_rp_, k, true, d_blas_ws_, blas_ws_bytes_,
-           stream);
-  const int red_blocks = std::min(1024, static_cast<int>(blocks_for(std::size_t(n) * k, k_threads)));
-  CUDA_CHECK(cudaMemsetAsync(d_scalar_f64_, 0, sizeof(double), stream));
-  frob_norm_sq_kernel<float><<<red_blocks, k_threads, 0, stream>>>(d_res_rp_, std::size_t(n) * k, d_scalar_f64_);
-  CUDA_CHECK(cudaMemsetAsync(d_failed_, 0, sizeof(float), stream));
-  amax_f32_kernel<<<red_blocks, k_threads, 0, stream>>>(d_w_rp_, std::size_t(n) * k, reinterpret_cast<float*>(d_failed_));
-  CUDA_CHECK(cudaGetLastError());
-  double ref_sq = 0.0;
+  prepare_hessian_and_w(w_dev, x_rms_dev, h_dev, n, k, 16, cfg.damping, cfg.smooth_alpha, cfg.use_smooth,
+                        cfg.hadamard16, cfg.group_actorder, stream);
   float w_amax = 0.0f;
-  CUDA_CHECK(cudaMemcpyAsync(&ref_sq, d_scalar_f64_, sizeof(double), cudaMemcpyDeviceToHost, stream));
-  CUDA_CHECK(cudaMemcpyAsync(&w_amax, d_failed_, sizeof(float), cudaMemcpyDeviceToHost, stream));
-  gpu::sync_download(stream);
-  const double ref_norm = std::max(std::sqrt(ref_sq), 1e-12);
+  const double ref_norm = compute_ref_norm_rp(n, k, &w_amax, stream);
 
   Nvfp4LayerOut out;
-  out.damping_used = cfg.damping + chol_info.damping_used;
 
   const float s2_rtn = nvfp4::global_scale_from_amax(w_amax);
   if (cfg.compute_baseline) {
@@ -1771,9 +1615,8 @@ Nvfp4LayerOut Engine::calibrate_nvfp4_layer(const float* w_dev, const __nv_bfloa
 
   const int* inv_perm_ptr = cfg.group_actorder ? d_inv_perm_ : nullptr;
   if (cfg.rank > 0) {
-    run_hsvd_rp(d_w_rp_, d_u_f32_, d_hinv_f32_, n, k, cfg.rank, 16, inv_perm_ptr, cfg.hadamard16,
-                cfg.deflated_svd ? 0.05f : 0.0f, d_h_diag_, d_up_bf16_, d_dn_bf16_, d_up_f32_, d_dn_rp_f32_, 4, 16, 0,
-                stream);
+    run_hsvd_rp(d_w_rp_, d_u_f32_, d_hinv_f32_, n, k, cfg.rank, 16, inv_perm_ptr, cfg.hadamard16, d_up_bf16_,
+                d_dn_bf16_, d_up_f32_, d_dn_rp_f32_, 4, 16, 0, stream);
   }
 
   float s2 = nvfp4::global_scale_from_amax(w_amax * cfg.global_scale_headroom);
@@ -1829,9 +1672,8 @@ Nvfp4LayerOut Engine::calibrate_nvfp4_layer(const float* w_dev, const __nv_bfloa
         d_w_rp_, d_dq_rp_, d_dq_rp_, std::size_t(n) * k);
     CUDA_CHECK(cudaGetLastError());
     if (cfg.rank > 0) {
-      run_hsvd_rp(d_dq_rp_, d_u_f32_, d_hinv_f32_, n, k, cfg.rank, 16, inv_perm_ptr, cfg.hadamard16,
-                  cfg.deflated_svd ? 0.05f : 0.0f, d_h_diag_, d_up_bf16_, d_dn_bf16_, d_up_f32_, d_dn_rp_f32_, 4, 16,
-                  std::uint64_t(it + 1), stream);
+      run_hsvd_rp(d_dq_rp_, d_u_f32_, d_hinv_f32_, n, k, cfg.rank, 16, inv_perm_ptr, cfg.hadamard16, d_up_bf16_,
+                  d_dn_bf16_, d_up_f32_, d_dn_rp_f32_, 4, 16, std::uint64_t(it + 1), stream);
       sgemm_rm(false, false, n, k, cfg.rank, -1.0f, d_up_f32_, cfg.rank, d_dn_rp_f32_, k, 1.0f, d_dq_rp_, k, true,
                d_blas_ws_, blas_ws_bytes_, stream);
     }
@@ -1841,7 +1683,7 @@ Nvfp4LayerOut Engine::calibrate_nvfp4_layer(const float* w_dev, const __nv_bfloa
       best_err = err;
       best_s2 = s2;
       if (cfg.group_actorder) {
-        permute_q_bytes_kernel<<<blocks_for(std::size_t(n) * (k / 2), k_threads), k_threads, 0, stream>>>(
+        permute_col_groups_kernel<std::uint8_t><<<blocks_for(std::size_t(n) * (k / 2), k_threads), k_threads, 0, stream>>>(
             d_q_rp_, d_q_out_, d_inv_perm_, n, k / 2, 8);
         permute_scales_kernel<std::uint8_t><<<blocks_for(std::size_t(n) * nb, k_threads), k_threads, 0, stream>>>(
             d_sf_rp_, d_sf_out_, d_inv_perm_, n, nb);
@@ -1865,10 +1707,7 @@ Nvfp4LayerOut Engine::calibrate_nvfp4_layer(const float* w_dev, const __nv_bfloa
   out.block_scale = std::move(best_sf);
   out.lora_up = std::move(best_up);
   out.lora_down = std::move(best_dn);
-  out.smooth_scale.resize(std::size_t(k));
-  CUDA_CHECK(cudaMemcpyAsync(out.smooth_scale.data(), d_smooth_bf16_, out.smooth_scale.size() * sizeof(__nv_bfloat16),
-                             cudaMemcpyDeviceToHost, stream));
-  gpu::sync_download(stream);
+  out.smooth_scale = download_smooth_scale(k, stream);
   out.global_scale = best_s2;
   out.final_rel_err = best_err;
   out.final_sqnr_db = -20.0 * std::log10(std::max(best_err, 1e-12));
@@ -1878,10 +1717,11 @@ Nvfp4LayerOut Engine::calibrate_nvfp4_layer(const float* w_dev, const __nv_bfloa
 AlphaSearchResult Engine::search_smooth_alpha(const float* w_dev, const __nv_bfloat16* x_rms_dev,
                                               const __nv_bfloat16* x_cal_dev, int m_cal, int n, int k,
                                               ActQuant act_quant, std::span<const float> alphas, cudaStream_t stream) {
-  if (!w_dev || !x_rms_dev || !x_cal_dev || m_cal <= 0 || n <= 0 || k <= 0 || alphas.empty())
-    throw std::invalid_argument("hessian_gptq::search_smooth_alpha: invalid args");
-  if (std::size_t(m_cal) * n > std::size_t(max_n_) * max_k_ || std::size_t(m_cal) * k > std::size_t(max_k_) * max_k_)
-    throw std::invalid_argument("hessian_gptq::search_smooth_alpha: m_cal exceeds engine scratch");
+  H3_CHECK(w_dev && x_rms_dev && x_cal_dev && m_cal > 0 && n > 0 && k > 0 && !alphas.empty(),
+           "hessian_gptq::search_smooth_alpha: invalid args");
+  H3_CHECK(std::size_t(m_cal) * n <= std::size_t(max_n_) * max_k_ &&
+               std::size_t(m_cal) * k <= std::size_t(max_k_) * max_k_,
+           "hessian_gptq::search_smooth_alpha: m_cal exceeds engine scratch");
 
   float* x_buf = d_u_f32_;
   float* y_ref = d_w_rp_;

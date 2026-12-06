@@ -3,14 +3,12 @@
 
 #include "core/check.h"
 #include "core/perf.h"
-#include "core/config.h"
 #include "core/math.h"
 #include "kernels/linear/blas.h"
 #include "kernels/linear/input.cuh"
+#include "kernels/norm/find_mod.cuh"
 
-#include <cublasLt.h>
 #include <cuda_bf16.h>
-#include <library_types.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -21,16 +19,9 @@
 namespace h3::lora {
 namespace {
 
-constexpr std::size_t kAlign = 256;
 constexpr int kSwigluStrip = 1536;
 constexpr int kPlainStrip = 4096;
 constexpr int kNormThreads = 256, kWarp = 32, kVec = 8, kMaxNormVecs = 24;
-
-__device__ __forceinline__ int find_mod(const norm::Range* ranges, int count, int row) {
-  for (int r = 0; r < count; ++r)
-    if (row >= ranges[r].begin && row < ranges[r].end) return ranges[r].mod;
-  return 0;
-}
 
 __device__ __forceinline__ void load_f8(const float* p, float (&v)[8]) {
   const float4 a = reinterpret_cast<const float4*>(p)[0], b = reinterpret_cast<const float4*>(p)[1];
@@ -42,12 +33,13 @@ __global__ void __launch_bounds__(kNormThreads)
     norm_slice_kernel(uint4* __restrict__ h, const uint4* __restrict__ res_y, const float* __restrict__ res_gate,
                       const uint4* __restrict__ weight, float eps, const float* __restrict__ shift,
                       const float* __restrict__ scale, int stride, const norm::Range* __restrict__ ranges,
-                      int range_count, int row_begin, int row_count, int width, uint4* __restrict__ out) {
+                      int range_count, const std::int32_t* __restrict__ row_mod, int row_begin, int row_count,
+                      int width, uint4* __restrict__ out) {
   const int vectors = width / kVec, lane = threadIdx.x & 31;
   const int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, warps = (gridDim.x * blockDim.x) >> 5;
   for (int local = warp; local < row_count; local += warps) {
     const int row = row_begin + local;
-    const std::size_t mod_off = std::size_t(find_mod(ranges, range_count, row)) * stride;
+    const std::size_t mod_off = std::size_t(norm::find_mod(ranges, range_count, row_mod, row)) * stride;
     uint4 held[kMaxNormVecs];
     float sum_sq = 0.f;
 #pragma unroll
@@ -92,8 +84,8 @@ __global__ void __launch_bounds__(kNormThreads)
 
 __global__ void __launch_bounds__(256)
     gate_slice_kernel(uint4* __restrict__ h, const uint4* __restrict__ delta, const float* __restrict__ gate,
-                      int stride, const norm::Range* __restrict__ ranges, int range_count, int row_begin,
-                      int row_count, int width) {
+                      int stride, const norm::Range* __restrict__ ranges, int range_count,
+                      const std::int32_t* __restrict__ row_mod, int row_begin, int row_count, int width) {
   const std::size_t vecs = std::size_t(width) >> 3;
   const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx >= std::size_t(row_count) * vecs) return;
@@ -102,7 +94,7 @@ __global__ void __launch_bounds__(256)
   float hv[8], dv[8], gv[8];
   linear::unpack_bf16(h[h_idx], hv);
   linear::unpack_bf16(delta[idx], dv);
-  load_f8(gate + std::size_t(find_mod(ranges, range_count, row)) * stride + vcol * 8, gv);
+  load_f8(gate + std::size_t(norm::find_mod(ranges, range_count, row_mod, row)) * stride + vcol * 8, gv);
 #pragma unroll
   for (int j = 0; j < 8; ++j) hv[j] = fmaf(dv[j], gv[j], hv[j]);
   h[h_idx] = detail::pack8_bf16(hv);
@@ -143,8 +135,8 @@ template <bool Accum, bool Gated>
 __global__ void __launch_bounds__(256)
     rank1_outer_kernel(const __nv_bfloat16* __restrict__ mid, const __nv_bfloat16* __restrict__ b,
                        uint4* __restrict__ dst, const float* __restrict__ gate, int stride,
-                       const norm::Range* __restrict__ ranges, int range_count, int row_begin, int rows,
-                       int out_rows, float scale) {
+                       const norm::Range* __restrict__ ranges, int range_count,
+                       const std::int32_t* __restrict__ row_mod, int row_begin, int rows, int out_rows, float scale) {
   const std::size_t vecs = std::size_t(out_rows) >> 3;
   const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx >= std::size_t(rows) * vecs) return;
@@ -156,7 +148,7 @@ __global__ void __launch_bounds__(256)
   if constexpr (Gated) {
     float gv[8];
     linear::unpack_bf16(dst[dst_idx], yv);
-    load_f8(gate + std::size_t(find_mod(ranges, range_count, row_begin + local)) * stride + vcol * 8, gv);
+    load_f8(gate + std::size_t(norm::find_mod(ranges, range_count, row_mod, row_begin + local)) * stride + vcol * 8, gv);
 #pragma unroll
     for (int j = 0; j < 8; ++j) yv[j] = fmaf(m_sc * bv[j], gv[j], yv[j]);
   } else if constexpr (Accum) {
@@ -197,13 +189,13 @@ void apply_factor(const Factors& f, const __nv_bfloat16* x, int m, int cols, __n
     if (gate)
       rank1_outer_kernel<true, true><<<blocks, 256, 0, stream>>>(
           mid_buf, f.b, reinterpret_cast<uint4*>(gate->h), gate->table, gate->stride, gate->ranges, gate->count,
-          gate_row, m, f.out_rows, f.scale);
+          gate->row_mod, gate_row, m, f.out_rows, f.scale);
     else if (beta != 0.f)
       rank1_outer_kernel<true, false><<<blocks, 256, 0, stream>>>(
-          mid_buf, f.b, reinterpret_cast<uint4*>(y), nullptr, 0, nullptr, 0, 0, m, f.out_rows, f.scale);
+          mid_buf, f.b, reinterpret_cast<uint4*>(y), nullptr, 0, nullptr, 0, nullptr, 0, m, f.out_rows, f.scale);
     else
       rank1_outer_kernel<false, false><<<blocks, 256, 0, stream>>>(
-          mid_buf, f.b, reinterpret_cast<uint4*>(y), nullptr, 0, nullptr, 0, 0, m, f.out_rows, f.scale);
+          mid_buf, f.b, reinterpret_cast<uint4*>(y), nullptr, 0, nullptr, 0, nullptr, 0, m, f.out_rows, f.scale);
     CUDA_CHECK(cudaGetLastError());
     return;
   }
@@ -223,7 +215,7 @@ struct BranchLayout {
   std::size_t mid_bytes = 0;
 };
 
-BranchLayout plan_branch(std::span<const Factors> factors, int rows, int cols, linear::Input input, bool gated) {
+BranchLayout plan(std::span<const Factors> factors, int rows, int cols, linear::Input input, bool gated) {
   BranchLayout l{};
   if (factors.empty() || rows <= 0) return l;
   l.all_rank1 = (cols > 0 && cols % 8 == 0);
@@ -239,15 +231,17 @@ BranchLayout plan_branch(std::span<const Factors> factors, int rows, int cols, l
   l.need_delta = (gated && !l.direct_gate_rank1);
   l.per_row_elems = (is_swiglu ? std::size_t(cols) : 0) + (l.need_delta ? std::size_t(l.out_rows) : 0);
   l.act_bytes = l.per_row_elems > 0
-                    ? round_up(std::size_t(std::min(rows, kSwigluStrip)) * l.per_row_elems * sizeof(__nv_bfloat16), kAlign)
+                    ? round_up(std::size_t(std::min(rows, kSwigluStrip)) * l.per_row_elems * sizeof(__nv_bfloat16),
+                               detail::kAlign)
                     : 0;
-  l.mid_bytes = round_up(std::size_t(std::min(rows, kPlainStrip)) * std::size_t(l.max_rank) * sizeof(__nv_bfloat16), kAlign);
+  l.mid_bytes = round_up(std::size_t(std::min(rows, kPlainStrip)) * std::size_t(l.max_rank) * sizeof(__nv_bfloat16),
+                         detail::kAlign);
   return l;
 }
 
 void run_branch(std::span<const Factors> factors, linear::Input input, const __nv_bfloat16* x, int rows, int cols,
                 __nv_bfloat16* y, const linear::Gate* gate, void* scratch, cudaStream_t stream) {
-  const BranchLayout l = plan_branch(factors, rows, cols, input, gate != nullptr);
+  const BranchLayout l = plan(factors, rows, cols, input, gate != nullptr);
   if (l.max_rank <= 0) return;
   if (!scratch) throw std::runtime_error("lora branch: scratch buffer is null");
   const bool is_swiglu = (input == linear::Input::swiglu);
@@ -295,7 +289,8 @@ void norm_slice(const linear::Norm& norm, __nv_bfloat16* h, int row_begin, int r
     norm_slice_kernel<Res><<<grid, kNormThreads, 0, stream>>>(
         reinterpret_cast<uint4*>(h), Res ? reinterpret_cast<const uint4*>(norm.residual->y) : nullptr,
         Res ? norm.residual->gate : nullptr, reinterpret_cast<const uint4*>(norm.weight), norm.eps, norm.shift,
-        norm.scale, norm.stride, norm.ranges, norm.count, row_begin, row_count, width, reinterpret_cast<uint4*>(out));
+        norm.scale, norm.stride, norm.ranges, norm.count, norm.row_mod, row_begin, row_count, width,
+        reinterpret_cast<uint4*>(out));
   };
   if (norm.residual) launch.template operator()<true>(); else launch.template operator()<false>();
   CUDA_CHECK(cudaGetLastError());
@@ -314,7 +309,7 @@ void gate_slice(const linear::Gate& gate, const __nv_bfloat16* delta, int row_be
   if (row_count <= 0) return;
   gate_slice_kernel<<<blocks_for(std::size_t(row_count) * (std::size_t(width) >> 3), 256), 256, 0, stream>>>(
       reinterpret_cast<uint4*>(gate.h), reinterpret_cast<const uint4*>(delta), gate.table, gate.stride, gate.ranges,
-      gate.count, row_begin, row_count, width);
+      gate.count, gate.row_mod, row_begin, row_count, width);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -341,29 +336,21 @@ void bf16_gemm(const __nv_bfloat16* x, const __nv_bfloat16* w, __nv_bfloat16* y,
 
 std::size_t branch_scratch_bytes(std::span<const Factors> factors, int rows, int cols, linear::Input input,
                                  bool gated) {
-  const BranchLayout l = plan_branch(factors, rows, cols, input, gated);
+  const BranchLayout l = plan(factors, rows, cols, input, gated);
   if (l.max_rank <= 0) return 0;
   return l.act_bytes + l.mid_bytes + detail::kBlasWsBytes;
 }
 
-std::size_t branch_down_scratch_bytes(std::span<const Factors> factors, int rows) {
+std::size_t down_scratch_bytes(std::span<const Factors> factors, int rows) {
   if (factors.empty() || rows <= 0) return 0;
-  std::size_t mid_bytes = 0;
-  for (const Factors& f : factors) {
-    if (f.rank <= 0 || f.scale == 0.f) continue;
-    mid_bytes += round_up(std::size_t(rows) * std::size_t(f.rank) * sizeof(__nv_bfloat16), kAlign);
-  }
+  const std::size_t mid_bytes = detail::mid_bytes_for(factors, rows);
   return mid_bytes > 0 ? (mid_bytes + detail::kBlasWsBytes) : 0;
 }
 
 int branch_down(std::span<const Factors> factors, const __nv_bfloat16* x, int rows, int cols,
                 void* scratch, linear::SwiGLUBranch* out, int max_out, cudaStream_t stream) {
   if (factors.empty() || rows <= 0) return 0;
-  std::size_t total_mid = 0;
-  for (const Factors& f : factors) {
-    if (f.rank <= 0 || f.scale == 0.f) continue;
-    total_mid += round_up(std::size_t(rows) * std::size_t(f.rank) * sizeof(__nv_bfloat16), kAlign);
-  }
+  const std::size_t total_mid = detail::mid_bytes_for(factors, rows);
   if (total_mid == 0) return 0;
   auto* base = static_cast<std::byte*>(scratch);
   void* blas_ws = base + total_mid;
@@ -373,7 +360,7 @@ int branch_down(std::span<const Factors> factors, const __nv_bfloat16* x, int ro
     if (f.rank <= 0 || f.scale == 0.f) continue;
     if (count >= max_out) throw std::runtime_error("lora branch_down: factor count exceeds limit");
     auto* mid = reinterpret_cast<__nv_bfloat16*>(base + off);
-    off += round_up(std::size_t(rows) * std::size_t(f.rank) * sizeof(__nv_bfloat16), kAlign);
+    off += round_up(std::size_t(rows) * std::size_t(f.rank) * sizeof(__nv_bfloat16), detail::kAlign);
     detail::bf16_gemm(x, f.a, mid, rows, f.rank, cols, cols, f.rank, f.scale, 0.f, blas_ws, detail::kBlasWsBytes, stream);
     out[count++] = {.mid = mid, .up = f.b, .rank = f.rank};
   }

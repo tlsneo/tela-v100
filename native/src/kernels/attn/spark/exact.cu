@@ -4,12 +4,10 @@
 
 #include "core/check.h"
 #include "core/math.h"
-#include "core/os.h"
 
 #include <cuda_fp16.h>
 
 #include <algorithm>
-#include <cstdlib>
 
 namespace h3::attn::spark {
 namespace {
@@ -65,12 +63,12 @@ __device__ __forceinline__ uint32_t v_ld_addr(uint32_t sv_base, int lane, int nt
 
 __device__ __forceinline__ void tile_qk_scores(uint32_t sk_base, const uint32_t (&qa)[k_chunks][4],
                                                const float2* pairs, const float (&q_scale)[2], int lane,
-                                               float (&p)[score_tiles][4], float (&bmax)[2]) {
+                                               float (&p)[k_score_tiles][4], float (&bmax)[2]) {
   const int qd = lane & 3;
   const uint32_t k0 = sk_base + ptx::swizzle_xor8(lane & 7, lane >> 3, k_row);
   const uint32_t k1 = sk_base + ptx::swizzle_xor8(lane & 7, 4 + (lane >> 3), k_row);
 #pragma unroll
-  for (int nt = 0; nt < score_tiles; ++nt) {
+  for (int nt = 0; nt < k_score_tiles; ++nt) {
     std::int32_t s_acc[4] = {0, 0, 0, 0};
     {
       uint32_t b[4];
@@ -91,7 +89,7 @@ __device__ __forceinline__ void tile_qk_scores(uint32_t sk_base, const uint32_t 
     p[nt][3] = fmaf(__int2float_rn(s_acc[3]), q_scale[1] * kb4.z, kb4.w);
   }
 #pragma unroll
-  for (int nt = 0; nt < score_tiles; ++nt) {
+  for (int nt = 0; nt < k_score_tiles; ++nt) {
     bmax[0] = fmaxf(bmax[0], p[nt][0]);
     bmax[0] = fmaxf(bmax[0], p[nt][1]);
     bmax[1] = fmaxf(bmax[1], p[nt][2]);
@@ -102,10 +100,10 @@ __device__ __forceinline__ void tile_qk_scores(uint32_t sk_base, const uint32_t 
 __device__ __forceinline__ void tile_qk_summary_scores(uint32_t sk_base, const uint32_t (&qa)[k_chunks][4],
                                                        const float2* pairs, const float (&q_scale)[2], int lane,
                                                        int base, int tiles, std::uint32_t bits0, std::uint32_t bits1,
-                                                       float (&p)[score_tiles][4], float (&bmax)[2], bool (&has)[2]) {
+                                                       float (&p)[k_score_tiles][4], float (&bmax)[2], bool (&has)[2]) {
   const int qd = lane & 3;
 #pragma unroll
-  for (int nt = 0; nt < score_tiles; ++nt) {
+  for (int nt = 0; nt < k_score_tiles; ++nt) {
     std::int32_t s_acc[4] = {0, 0, 0, 0};
 #pragma unroll
     for (int j = 0; j < 2; ++j) {
@@ -119,15 +117,15 @@ __device__ __forceinline__ void tile_qk_summary_scores(uint32_t sk_base, const u
     const int local0 = key_of(c0), local1 = key_of(c0 + 1);
     const bool is_live0 = (base + local0) < tiles && ((local0 < 32 ? bits0 : bits1) & (1u << (local0 & 31)));
     const bool is_live1 = (base + local1) < tiles && ((local1 < 32 ? bits0 : bits1) & (1u << (local1 & 31)));
-    const float k0s = is_live0 ? kb4.x : 0.f, m0 = is_live0 ? kb4.y : neg;
-    const float k1s = is_live1 ? kb4.z : 0.f, m1 = is_live1 ? kb4.w : neg;
+    const float k0s = is_live0 ? kb4.x : 0.f, m0 = is_live0 ? kb4.y : k_neg;
+    const float k1s = is_live1 ? kb4.z : 0.f, m1 = is_live1 ? kb4.w : k_neg;
 #pragma unroll
     for (int e = 0; e < 4; ++e) {
       const int row = e >> 1;
       const float s = (e & 1) ? fmaf(__int2float_rn(s_acc[e]), q_scale[row] * k1s, m1)
                               : fmaf(__int2float_rn(s_acc[e]), q_scale[row] * k0s, m0);
       p[nt][e] = s;
-      if (s > masked) {
+      if (s > k_masked) {
         has[row] = true;
         bmax[row] = fmaxf(bmax[row], s);
       }
@@ -136,7 +134,7 @@ __device__ __forceinline__ void tile_qk_summary_scores(uint32_t sk_base, const u
 }
 
 template <bool is_guarded, bool double_buf, bool use_fp8>
-__device__ __forceinline__ void tile_softmax_pv(float (&p)[score_tiles][4], float (&bmax)[2], bool (&has)[2],
+__device__ __forceinline__ void tile_softmax_pv(float (&p)[k_score_tiles][4], float (&bmax)[2], bool (&has)[2],
                                                 uint32_t sv_base, int lane, float pv_tau, float (&m_r)[2],
                                                 float (&l_r)[2], float (&c_r)[2], float (&o_acc)[out_tiles][4],
                                                 uint32_t (&o16)[out_tiles][2], int& acc_n) {
@@ -228,7 +226,7 @@ __device__ __forceinline__ void tile_softmax_pv(float (&p)[score_tiles][4], floa
   const float off0 = is_guarded && !has[0] ? 3.0e38f : bmax[0] - 7.99435344f;
   const float off1 = is_guarded && !has[1] ? 3.0e38f : bmax[1] - 7.99435344f;
 #pragma unroll
-  for (int nt = 0; nt < score_tiles; ++nt) {
+  for (int nt = 0; nt < k_score_tiles; ++nt) {
     p[nt][0] = exp2f(p[nt][0] - off0);
     p[nt][1] = exp2f(p[nt][1] - off0);
     p[nt][2] = exp2f(p[nt][2] - off1);
@@ -310,8 +308,8 @@ __device__ __forceinline__ void load_q_frags(const ExactParams& pm, int h, int q
     qa[kc][1] = *reinterpret_cast<const uint32_t*>(p1 + kc * 32);
     qa[kc][3] = *reinterpret_cast<const uint32_t*>(p1 + kc * 32 + 16);
   }
-  qsc[0] = pm.q_scale[std::size_t(h) * pm.rows + r0] * scale_log2;
-  qsc[1] = pm.q_scale[std::size_t(h) * pm.rows + r1] * scale_log2;
+  qsc[0] = pm.q_scale[std::size_t(h) * pm.rows + r0] * k_scale_log2;
+  qsc[1] = pm.q_scale[std::size_t(h) * pm.rows + r1] * k_scale_log2;
 }
 
 template <bool use_fp8>
@@ -325,7 +323,7 @@ __device__ __forceinline__ void store_epilogue(const ExactParams& pm, int h, int
     }
   }
   const int qd = lane & 3;
-  constexpr float v_rescale = use_fp8 ? (127.0f / fp8_v_max) : 1.0f;
+  constexpr float v_rescale = use_fp8 ? (127.0f / k_fp8_v_max) : 1.0f;
   const float inv0 = v_rescale / fmaxf(l_r[0], 1e-30f), inv1 = v_rescale / fmaxf(l_r[1], 1e-30f);
   const int r0_e = q_row0 < pm.rows ? map_row(q_row0, pm.query_permutation, pm.order, pm.rows, pm.video_tokens, h) : pm.queries;
   const int r1_e =
@@ -378,7 +376,7 @@ __global__ void __launch_bounds__(d_warps * 32, 1) exact_dense_kernel(const Exac
 
   if (int(threadIdx.x) < d_warps * 16) {
     const int r = min(pm.sink_first * tile + int(blockIdx.x) * (d_warps * 16) + int(threadIdx.x), pm.rows - 1);
-    reinterpret_cast<float*>(smem + ss_off + 1024)[int(threadIdx.x)] = pm.q_scale[std::size_t(blockIdx.y) * pm.rows + r] * scale_log2;
+    reinterpret_cast<float*>(smem + ss_off + 1024)[int(threadIdx.x)] = pm.q_scale[std::size_t(blockIdx.y) * pm.rows + r] * k_scale_log2;
   }
   uint32_t qa[k_chunks][4];
   {
@@ -391,7 +389,7 @@ __global__ void __launch_bounds__(d_warps * 32, 1) exact_dense_kernel(const Exac
   uint32_t o16[out_tiles][2];
   int acc_n = 0;
   zero_accum<use_fp8>(o_acc, o16);
-  float m_r[2] = {neg, neg}, l_r[2] = {0.f, 0.f}, c_r[2] = {neg, neg};
+  float m_r[2] = {k_neg, k_neg}, l_r[2] = {0.f, 0.f}, c_r[2] = {k_neg, k_neg};
 
   auto stage_tile = [&](int kb, int buf) {
     const std::size_t b = std::size_t(blockIdx.y) * pm.tiles + kb;
@@ -421,8 +419,8 @@ __global__ void __launch_bounds__(d_warps * 32, 1) exact_dense_kernel(const Exac
     commit_copies();
 
     const float2* ss = reinterpret_cast<const float2*>(smem + ss_off + (cur << 9));
-    float p[score_tiles][4];
-    float bmax[2] = {use_fp8 ? neg : (m_r[0] - 20.f), use_fp8 ? neg : (m_r[1] - 20.f)};
+    float p[k_score_tiles][4];
+    float bmax[2] = {use_fp8 ? k_neg : (m_r[0] - 20.f), use_fp8 ? k_neg : (m_r[1] - 20.f)};
     bool has[2] = {true, true};
     const float* qsc_p = reinterpret_cast<const float*>(smem + ss_off + 1024) + (int(threadIdx.x) >> 5) * 16 + (lane >> 2);
     const float qsc_cur[2] = {qsc_p[0], qsc_p[8]};
@@ -467,7 +465,7 @@ __global__ void __launch_bounds__(threads, min_blocks) exact_sparse_kernel(const
   uint32_t o16[out_tiles][2];
   int acc_n = 0;
   zero_accum<use_fp8>(o_acc, o16);
-  float m_r[2] = {neg, neg}, l_r[2] = {0.f, 0.f}, c_r[2] = {neg, neg};
+  float m_r[2] = {k_neg, k_neg}, l_r[2] = {0.f, 0.f}, c_r[2] = {k_neg, k_neg};
 
   const uint32_t k_off = ptx::swizzle_xor8(tid >> 3, tid & 7, k_row);
   const uint32_t v_off = tile_bytes + ptx::swizzle64(tid >> 2, tid & 3);
@@ -506,8 +504,8 @@ __global__ void __launch_bounds__(threads, min_blocks) exact_sparse_kernel(const
 
     const uint32_t sbase = base + cur * stage_bytes;
     const float2* ss = reinterpret_cast<const float2*>(smem + cur * stage_bytes + 2 * tile_bytes);
-    float p[score_tiles][4];
-    float bmax[2] = {use_fp8 ? neg : (m_r[0] - 20.f), use_fp8 ? neg : (m_r[1] - 20.f)};
+    float p[k_score_tiles][4];
+    float bmax[2] = {use_fp8 ? k_neg : (m_r[0] - 20.f), use_fp8 ? k_neg : (m_r[1] - 20.f)};
     bool has[2] = {true, true};
     tile_qk_scores(sbase, qa, ss, qsc, lane, p, bmax);
     tile_softmax_pv<false, true, use_fp8>(p, bmax, has, sbase + tile_bytes, lane, pm.pv_tau, m_r, l_r, c_r, o_acc, o16, acc_n);
@@ -519,16 +517,7 @@ __global__ void __launch_bounds__(threads, min_blocks) exact_sparse_kernel(const
   const std::uint32_t* my_bits = pm.unrouted + tile_of_head * words;
   const int groups = (pm.tiles + tile - 1) / tile;
   const std::size_t h_groups = std::size_t(h) * (pm.padded / tile);
-  auto find_summary = [&](int start) -> int {
-    for (int g = start; g < groups; ++g) {
-      const int sb = g * tile, word = g * 2;
-      std::uint32_t w0 = lane == 0 ? my_bits[word] : 0u;
-      std::uint32_t w1 = lane == 0 && sb + 32 < pm.tiles ? my_bits[word + 1] : 0u;
-      if (__shfl_sync(0xffffffffu, w0 | w1, 0) != 0u) return g;
-    }
-    return groups;
-  };
-  int group = find_summary(0);
+  int group = next_summary_group(my_bits, 0, groups, pm.tiles, lane);
   if (group < groups) {
     const std::size_t g_off = std::size_t(h) * pm.padded + group * tile;
     copy_tile(pm.summary_k + g_off * head_dim, pm.summary_v + (h_groups + group) * tile_bytes,
@@ -540,7 +529,7 @@ __global__ void __launch_bounds__(threads, min_blocks) exact_sparse_kernel(const
   while (group < groups) {
     wait_copies<0>();
     __syncthreads();
-    const int n_group = find_summary(group + 1);
+    const int n_group = next_summary_group(my_bits, group + 1, groups, pm.tiles, lane);
     if (n_group < groups) {
       const std::size_t g_off = std::size_t(h) * pm.padded + n_group * tile;
       copy_tile(pm.summary_k + g_off * head_dim, pm.summary_v + (h_groups + n_group) * tile_bytes,
@@ -554,8 +543,8 @@ __global__ void __launch_bounds__(threads, min_blocks) exact_sparse_kernel(const
         __shfl_sync(0xffffffffu, (lane == 0 && sum_base + 32 < pm.tiles) ? my_bits[word + 1] : 0u, 0);
     const uint32_t sbase = base + cur * stage_bytes;
     const float2* ss = reinterpret_cast<const float2*>(smem + cur * stage_bytes + 2 * tile_bytes);
-    float p[score_tiles][4];
-    float bmax[2] = {use_fp8 ? neg : (m_r[0] - 20.f), use_fp8 ? neg : (m_r[1] - 20.f)};
+    float p[k_score_tiles][4];
+    float bmax[2] = {use_fp8 ? k_neg : (m_r[0] - 20.f), use_fp8 ? k_neg : (m_r[1] - 20.f)};
     bool has[2] = {false, false};
     tile_qk_summary_scores(sbase, qa, ss, qsc, lane, sum_base, pm.tiles, bits0, bits1, p, bmax, has);
     tile_softmax_pv<true, true, use_fp8>(p, bmax, has, sbase + tile_bytes, lane, pm.pv_tau, m_r, l_r, c_r, o_acc, o16,
@@ -570,7 +559,7 @@ __global__ void __launch_bounds__(threads, min_blocks) exact_sparse_kernel(const
 }
 
 template <bool use_fp8>
-void launch_exact(const Dims& dims, const Buffers& b, const ExactParams& pm, bool v_already_fp8, cudaStream_t stream) {
+void dispatch(const Dims& dims, const Buffers& b, const ExactParams& pm, bool v_already_fp8, cudaStream_t stream) {
   if constexpr (use_fp8) {
     if (!v_already_fp8) {
       const std::size_t v_u4 = std::size_t(dims.heads) * dims.tiles * tile_bytes / 16;
@@ -602,25 +591,33 @@ void launch_exact(const Dims& dims, const Buffers& b, const ExactParams& pm, boo
 
 }
 
+#if !defined(H3_HAVE_SM120_ARCH)
+void run_spark_fp4_120a(const Source&, const Dims&, const std::int32_t*, const std::int32_t*, const std::int32_t*,
+                        const Buffers&, __nv_bfloat16*, Fp4PvMode, cudaStream_t) {
+  throw std::runtime_error("mma_fp4 Spark requires a build with Blackwell sm_120/sm_121 support");
+}
+void run_exact_fp4_from_int8_120a(const Dims&, const std::int32_t*, const std::int32_t*, const Buffers&, __nv_bfloat16*,
+                                  Fp4PvMode, cudaStream_t, bool) {
+  throw std::runtime_error("mma_fp4 Spark requires a build with Blackwell sm_120/sm_121 support");
+}
+#endif
+
 void run_exact(const Dims& dims, const std::int32_t* query_permutation, const std::int32_t* order, const Buffers& b,
                __nv_bfloat16* out, Path path, cudaStream_t stream, bool v_already_fp8) {
-  constexpr float k_pv_tau = -11.0f;
+  if (path == Path::mma_fp4) {
+    run_exact_fp4_from_int8_120a(dims, query_permutation, order, b, out, k_default_fp4_pv_mode, stream, v_already_fp8);
+    return;
+  }
   const bool use_fp8 = (path == Path::mma_fp8) && ptx::device_has_fp8();
   const ExactParams pm{b.q, b.q_scale, b.k, b.k_scale, b.v_t, b.v_scale, b.keys, b.key_count,
                        b.summary_k, b.summary_scale, b.summary_v, b.unrouted, query_permutation, order,
                        out, dims.video_tokens, dims.queries, dims.rows, dims.heads, dims.tiles, dims.padded, dims.sink_first,
                        k_pv_tau};
   if (use_fp8) {
-    launch_exact<true>(dims, b, pm, v_already_fp8, stream);
+    dispatch<true>(dims, b, pm, v_already_fp8, stream);
   } else {
-    launch_exact<false>(dims, b, pm, false, stream);
+    dispatch<false>(dims, b, pm, false, stream);
   }
-}
-
-void run_exact(const Dims& dims, const std::int32_t* query_permutation, const std::int32_t* order, const Buffers& b,
-               __nv_bfloat16* out, cudaStream_t stream) {
-  const Path path = ptx::device_has_fp8() ? Path::mma_fp8 : Path::mma_int8;
-  run_exact(dims, query_permutation, order, b, out, path, stream, false);
 }
 
 }

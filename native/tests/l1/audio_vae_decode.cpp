@@ -1,5 +1,4 @@
-// L1 test: BigVGAN audio VAE decoder against ComfyUI FP32 PyTorch oracle (s506-audio-dec-oracle.safetensors).
-#include "check.h"
+#include "test_gpu_utils.h"
 #include "core/arena.h"
 #include "core/check.h"
 #include "core/safetensors.h"
@@ -17,7 +16,7 @@
 using namespace h3;
 
 int main() {
-  return check::run("audio_vae_decode", [] {
+  return test_gpu::run("audio_vae_decode", [] {
     const char* env = std::getenv("H3_AUDIO_VAE");
     const char* models_env = std::getenv("H3_MODELS");
     const char* home = std::getenv("HOME");
@@ -44,9 +43,9 @@ int main() {
       const Safetensors oracle(oracle_path);
       const std::vector<float> z = check::read<float>(oracle, "z");        // [32, 2, steps]
       const std::vector<float> ref = check::read<float>(oracle, "wav");    // [2, steps * 800] planar
-      const int steps = int(z.size() / (audio_vae::channels * audio_vae::streams));
-      const int samples = steps * audio_vae::step_samples;
-      check::require(int(ref.size()) == audio_vae::streams * samples, "oracle wav shape mismatch");
+      const int steps = int(z.size() / (audio_vae::k_channels * audio_vae::k_streams));
+      const int samples = steps * audio_vae::k_step_samples;
+      check::require(int(ref.size()) == audio_vae::k_streams * samples, "oracle wav shape mismatch");
 
       const std::size_t scratch = audio_vae::decode_scratch_bytes(dec, steps);
       arena.resize(scratch);
@@ -55,11 +54,11 @@ int main() {
       const std::vector<float> pcm = audio_vae::decode(dec, z.data(), steps, arena.at(0), stream);
       const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 
-      check::require(int(pcm.size()) == audio_vae::streams * samples, "decoded pcm size mismatch");
+      check::require(int(pcm.size()) == audio_vae::k_streams * samples, "decoded pcm size mismatch");
       double diff = 0, norm = 0, max_abs = 0;
-      for (int s = 0; s < audio_vae::streams; ++s) {
+      for (int s = 0; s < audio_vae::k_streams; ++s) {
         for (int i = 0; i < samples; ++i) {
-          const double got = pcm[std::size_t(i) * audio_vae::streams + s];
+          const double got = pcm[std::size_t(i) * audio_vae::k_streams + s];
           const double want = ref[std::size_t(s) * samples + i];
           const double d = got - want;
           diff += d * d;
@@ -76,7 +75,6 @@ int main() {
                   oracle_path.string().c_str());
     }
 
-    // Chunked BigVGAN checks: flat <= 800 MiB VRAM at 10s/30s/60s, exact chunk seam parity (< 1e-4), and 60s decode.
     const std::size_t sb_10s = audio_vae::decode_scratch_bytes(dec, 400);
     const std::size_t sb_30s = audio_vae::decode_scratch_bytes(dec, 1200);
     const std::size_t sb_60s = audio_vae::decode_scratch_bytes(dec, 2400);
@@ -87,29 +85,28 @@ int main() {
     arena.resize(sb_60s);
 
     auto make_lat = [](int steps) {
-      std::vector<float> z(std::size_t(audio_vae::channels) * audio_vae::streams * steps);
-      for (int c = 0; c < audio_vae::channels; ++c)
-        for (int s = 0; s < audio_vae::streams; ++s)
+      std::vector<float> z(std::size_t(audio_vae::k_channels) * audio_vae::k_streams * steps);
+      for (int c = 0; c < audio_vae::k_channels; ++c)
+        for (int s = 0; s < audio_vae::k_streams; ++s)
           for (int t = 0; t < steps; ++t)
-            z[(std::size_t(c) * audio_vae::streams + s) * steps + t] =
+            z[(std::size_t(c) * audio_vae::k_streams + s) * steps + t] =
                 0.5f * std::sin(0.07f * float(t) + 0.31f * float(c) + 0.5f * float(s));
       return z;
     };
 
     const auto z400 = make_lat(400);
-    // Shifted single-chunk oracle covering [160..352) (192 steps <= core 256, never chunked) centered on the 255|256 seam.
     constexpr int win_lo = 160, win_steps = 192, cmp_lo = 224, cmp_hi = 288;
-    std::vector<float> z_win(std::size_t(audio_vae::channels) * audio_vae::streams * win_steps);
-    for (int c = 0; c < audio_vae::channels; ++c)
-      for (int s = 0; s < audio_vae::streams; ++s)
+    std::vector<float> z_win(std::size_t(audio_vae::k_channels) * audio_vae::k_streams * win_steps);
+    for (int c = 0; c < audio_vae::k_channels; ++c)
+      for (int s = 0; s < audio_vae::k_streams; ++s)
         for (int t = 0; t < win_steps; ++t)
-          z_win[(std::size_t(c) * audio_vae::streams + s) * win_steps + t] =
-              z400[(std::size_t(c) * audio_vae::streams + s) * 400 + (win_lo + t)];
+          z_win[(std::size_t(c) * audio_vae::k_streams + s) * win_steps + t] =
+              z400[(std::size_t(c) * audio_vae::k_streams + s) * 400 + (win_lo + t)];
     const auto pcm_win = audio_vae::decode(dec, z_win.data(), win_steps, arena.at(0), stream);
     const auto t10 = std::chrono::steady_clock::now();
     const auto pcm_400 = audio_vae::decode(dec, z400.data(), 400, arena.at(0), stream);
     const double ms_10s = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t10).count();
-    const std::size_t stride_f = std::size_t(audio_vae::step_samples) * audio_vae::streams;
+    const std::size_t stride_f = std::size_t(audio_vae::k_step_samples) * audio_vae::k_streams;
     const std::size_t cmp_floats = std::size_t(cmp_hi - cmp_lo) * stride_f;
     double diff = 0, norm = 0, max_abs = 0;
     for (std::size_t i = 0; i < cmp_floats; ++i) {
@@ -128,7 +125,7 @@ int main() {
     const auto t60 = std::chrono::steady_clock::now();
     const auto pcm_60 = audio_vae::decode(dec, z2400.data(), 2400, arena.at(0), stream);
     const double ms_60s = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t60).count();
-    check::require(pcm_60.size() == std::size_t(2400) * audio_vae::step_samples * audio_vae::streams, "60s pcm size");
+    check::require(pcm_60.size() == std::size_t(2400) * audio_vae::k_step_samples * audio_vae::k_streams, "60s pcm size");
     for (float v : pcm_60) check::require(std::isfinite(v), "60s BigVGAN produced non-finite sample");
     std::printf("60s BigVGAN decode (2400 steps, 1.92M samples): %.1f ms inside %.1f MiB scratch (OK)\n",
                 ms_60s, double(sb_60s) / 1048576.0);

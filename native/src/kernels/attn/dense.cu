@@ -4,14 +4,10 @@
 
 #include "core/check.h"
 #include "core/math.h"
-#include "core/os.h"
 
 #include <cuda_fp16.h>
 
-#include <climits>
 #include <cmath>
-#include <cstdlib>
-#include <optional>
 #include <stdexcept>
 
 namespace h3::attn {
@@ -60,24 +56,7 @@ struct PvFp8 {
   __device__ static uint32_t v_dst(int tid) { return swizzle64(tid >> 2, tid & 3); }
 
   __device__ static void accumulate_f16(const float (&p)[8][4], uint32_t v, int lane, uint32_t (&o16)[16][2]) {
-    uint32_t a[2][4];
-#pragma unroll
-    for (int kk = 0; kk < 2; ++kk) {
-      const int n = 4 * kk;
-      a[kk][0] = pack_e4m3(p[n][0], p[n][1], p[n + 1][0], p[n + 1][1]);
-      a[kk][1] = pack_e4m3(p[n][2], p[n][3], p[n + 1][2], p[n + 1][3]);
-      a[kk][2] = pack_e4m3(p[n + 2][0], p[n + 2][1], p[n + 3][0], p[n + 3][1]);
-      a[kk][3] = pack_e4m3(p[n + 2][2], p[n + 2][3], p[n + 3][2], p[n + 3][3]);
-    }
-    uint32_t b[2][4];
-    ldsm4(b[0], v + swizzle64(lane & 7, lane >> 3));
-#pragma unroll
-    for (int nt = 0; nt < 16; ++nt) {
-      const int cur = nt & 1;
-      if (nt + 1 < 16) ldsm4(b[cur ^ 1], v + swizzle64((nt + 1) * 8 + (lane & 7), lane >> 3));
-      mma_e4m3_f16(o16[nt], a[0], b[cur][0], b[cur][1]);
-      mma_e4m3_f16(o16[nt], a[1], b[cur][2], b[cur][3]);
-    }
+    accumulate_pv_fp8(p, v, lane, o16);
   }
   __device__ static float2 v_scale2(const DenseOperands& ops, int h, int dim) {
     return *reinterpret_cast<const float2*>(ops.v_scale + h * head_dim + dim);
@@ -468,26 +447,8 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas<Pv, warps, stages>)) att
   if constexpr (Pv::has_f16_buf) {
     if (acc_n > 0) flush_f16(o16, o);
   }
-
-#pragma unroll
-  for (int r = 0; r < 2; ++r) {
-    l[r] += __shfl_xor_sync(0xffffffffu, l[r], 1);
-    l[r] += __shfl_xor_sync(0xffffffffu, l[r], 2);
-  }
-#pragma unroll
-  for (int rr = 0; rr < 2; ++rr) {
-    const int r = row0 + gid + 8 * rr, e = r < p.rows ? p.order[std::size_t(h) * p.rows + r] : -1;
-    if (e < 0 || e >= p.src.queries) continue;
-    const float inv = 1.f / l[rr];
-    __nv_bfloat16* dst = p.out + std::size_t(e) * (p.heads * head_dim) + h * head_dim + 2 * t4;
-#pragma unroll
-    for (int nt = 0; nt < 16; ++nt) {
-      const int d = nt * 8 + 2 * t4;
-      const float2 vs = Pv::v_scale2(p.ops, h, d);
-      *reinterpret_cast<__nv_bfloat162*>(dst + nt * 8) =
-          __floats2bfloat162_rn(o[nt][2 * rr] * inv * vs.x, o[nt][2 * rr + 1] * inv * vs.y);
-    }
-  }
+  store_dense_output<false, false>(o, l, row0, gid, t4, h, p.rows, p.src.queries, p.heads, p.order, p.out,
+                                   [&](int d) { return Pv::v_scale2(p.ops, h, d); });
 }
 
 template <class Pv, int warps, int stages>
@@ -501,6 +462,20 @@ void launch(const Params& p, cudaStream_t stream) {
 
 }
 
+#if !defined(H3_HAVE_SM120_ARCH)
+Shape pick_fp4_shape_120a(const Device&, Fp4PvMode) { return Shape{8, 3}; }
+void prepare_dense_fp4_120a(const Source&, const std::int32_t*, int, int, const DenseOperands&, Fp4PvMode, cudaStream_t) {
+  throw std::runtime_error("mma_fp4 requires a build with Blackwell sm_120/sm_121 support");
+}
+void run_dense_fp4_120a(const Source&, const std::int32_t*, int, int, const DenseOperands&, Shape, Fp4PvMode,
+                        __nv_bfloat16*, cudaStream_t) {
+  throw std::runtime_error("mma_fp4 requires a build with Blackwell sm_120/sm_121 support");
+}
+void repack_dense_int8_to_fp4_120a(const DenseOperands&, int, int, cudaStream_t) {
+  throw std::runtime_error("mma_fp4 requires a build with Blackwell sm_120/sm_121 support");
+}
+#endif
+
 // 12-warp CTAs (168 regs/thread, 0 spills) fit PvF16 (12x3/12x2) and PvInt8 (12x2); PvFp8 uses 8x3/4x3 for L1/MMA balance.
 Shape pick_shape(Path path, const Device& device) {
   switch (path) {
@@ -510,6 +485,8 @@ Shape pick_shape(Path path, const Device& device) {
       return device.smem_per_sm >= Smem<PvFp8, 3>::bytes + 1024 ? Shape{8, 3} : Shape{4, 3};
     case Path::mma_int8:
       return device.smem_per_sm >= Smem<PvInt8, 2>::bytes + 1024 ? Shape{12, 2} : Shape{4, 3};
+    case Path::mma_fp4:
+      return pick_fp4_shape_120a(device, k_default_fp4_pv_mode);
   }
   return Shape{8, 3};
 }
@@ -540,6 +517,8 @@ void run_dense(Path path, const Source& src, const std::int32_t* order, int rows
     case Path::mma_int8_f16: return dispatch<PvF16>(make_params(PvF16::pv_tau), shape, stream);
     case Path::mma_fp8: return dispatch<PvFp8>(make_params(PvFp8::pv_tau), shape, stream);
     case Path::mma_int8: return dispatch<PvInt8>(make_params(PvInt8::pv_tau), shape, stream);
+    case Path::mma_fp4:
+      return run_dense_fp4_120a(src, order, rows, heads, ops, shape, k_default_fp4_pv_mode, out, stream);
   }
 }
 

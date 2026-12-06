@@ -13,13 +13,11 @@ namespace {
 
 struct LinearCall {
   detail::NormMode norm_mode = detail::NormMode::none;
-  const RmsNorm<__nv_bfloat16>* rms = nullptr;
   const AdaNorm* ada = nullptr;
   Tensor<const __nv_bfloat16> x_in{};
   Tensor<__nv_bfloat16> h_mut{};
   detail::OutMode out_mode = detail::OutMode::write_y;
   Tensor<__nv_bfloat16> y_out{};
-  Tensor<__nv_bfloat16> h_out{};
   const Gate* gate_out = nullptr;
   int r0_base = 0;
   int total_rows = 0;
@@ -29,7 +27,7 @@ int effective_chunk(int rows, int chunk_rows) noexcept {
   return (chunk_rows > 0 && chunk_rows < rows) ? chunk_rows : rows;
 }
 
-void run_linear(const Linear& lin, Ctx& c, const LinearCall& call, const LinearHooks& hooks) {
+void exec(const Linear& lin, Ctx& c, const LinearCall& call, const LinearHooks& hooks) {
   if (call.total_rows <= 0 || lin.in_features() <= 0) return;
   const bool fuse_qnorm = call.norm_mode == detail::NormMode::ada && call.ada->can_fuse_quant() &&
                           linear::is_quantized(lin.format) &&
@@ -37,13 +35,11 @@ void run_linear(const Linear& lin, Ctx& c, const LinearCall& call, const LinearH
                           !c.tap.active() && !(hooks.post && hooks.post_needs_input);
   const bool emit_norm = fuse_qnorm && lin.has_branch();
   const bool need_norm_tmp =
-      (call.norm_mode == detail::NormMode::rms) ||
-      (call.norm_mode == detail::NormMode::ada &&
-       (!fuse_qnorm || emit_norm || detail::needs_qnorm_tmp(lin.format, lin.path, lin.w)));
+      call.norm_mode == detail::NormMode::ada &&
+      (!fuse_qnorm || emit_norm || detail::needs_qnorm_tmp(lin.format, lin.path, lin.w));
   const bool fuse_gate = (call.out_mode == detail::OutMode::add_gate) &&
                          linear::is_quantized(lin.format) && call.gate_out->is_ranged();
-  const bool need_y_tmp =
-      (call.out_mode == detail::OutMode::add_h) || (call.out_mode == detail::OutMode::add_gate && !fuse_gate);
+  const bool need_y_tmp = call.out_mode == detail::OutMode::add_gate && !fuse_gate;
   const int step = effective_chunk(call.total_rows, lin.chunk_rows);
 
   for (int local = 0; local < call.total_rows; local += step) {
@@ -59,11 +55,11 @@ void run_linear(const Linear& lin, Ctx& c, const LinearCall& call, const LinearH
                                                              linear::Input::plain, fuse_gate))
                      : Workspace{};
     if (c.is_measuring()) continue;
-    const auto in = detail::prep_linear_in(lin, c, call.norm_mode, call.rms, call.ada, call.x_in,
+    const auto in = detail::prep_linear_in(lin, c, call.norm_mode, nullptr, call.ada, call.x_in,
                                            call.h_mut, local, global_r0, n, fuse_qnorm, norm_tmp, ws,
                                            hooks.tap_slot);
     detail::finish_linear_out(lin, c, call.out_mode, in.coded, in.plain, linear::Input::plain, br_ws,
-                              call.y_out, call.h_out, call.gate_out, y_tmp, fuse_gate, hooks.post,
+                              call.y_out, {}, call.gate_out, y_tmp, fuse_gate, hooks.post,
                               hooks.post_ctx, hooks.post_begin, hooks.post_end, local, global_r0, n);
   }
 }
@@ -285,7 +281,7 @@ void Linear::forward(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<__nv_bfloat16
                      const LinearHooks& hooks) const {
   if (x.rows != y.rows || x.cols != in_features() || y.cols != out_features())
     throw std::invalid_argument("Linear::forward: shape mismatch");
-  run_linear(*this, c, {.x_in = x, .y_out = y, .total_rows = x.rows}, hooks);
+  exec(*this, c, {.x_in = x, .y_out = y, .total_rows = x.rows}, hooks);
 }
 
 void Linear::forward(Ctx& c, const AdaNorm& norm, Tensor<__nv_bfloat16> h, Tensor<__nv_bfloat16> y,
@@ -298,29 +294,10 @@ void Linear::forward_slice(Ctx& c, const AdaNorm& norm, Tensor<__nv_bfloat16> h,
   if (r0_base < 0 || total_n < 0 || r0_base > h.rows || total_n > h.rows - r0_base ||
       y.rows != total_n || h.cols != in_features() || y.cols != out_features())
     throw std::invalid_argument("Linear::forward_slice: shape or range mismatch");
-  run_linear(*this, c,
-             {.norm_mode = detail::NormMode::ada, .ada = &norm, .h_mut = h, .y_out = y,
-              .r0_base = r0_base, .total_rows = total_n},
-             hooks);
-}
-
-void Linear::forward(Ctx& c, const RmsNorm<__nv_bfloat16>& norm, Tensor<const __nv_bfloat16> x,
-                     Tensor<__nv_bfloat16> y, const LinearHooks& hooks) const {
-  if (x.rows != y.rows || x.cols != in_features() || y.cols != out_features())
-    throw std::invalid_argument("Linear::forward(RmsNorm): shape mismatch");
-  run_linear(*this, c,
-             {.norm_mode = detail::NormMode::rms, .rms = &norm, .x_in = x, .y_out = y,
-              .total_rows = x.rows},
-             hooks);
-}
-
-void Linear::add_to(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<__nv_bfloat16> h,
-                    const LinearHooks& hooks) const {
-  if (x.rows != h.rows || x.cols != in_features() || h.cols != out_features())
-    throw std::invalid_argument("Linear::add_to: shape mismatch");
-  run_linear(*this, c,
-             {.x_in = x, .out_mode = detail::OutMode::add_h, .h_out = h, .total_rows = x.rows},
-             hooks);
+  exec(*this, c,
+       {.norm_mode = detail::NormMode::ada, .ada = &norm, .h_mut = h, .y_out = y,
+        .r0_base = r0_base, .total_rows = total_n},
+       hooks);
 }
 
 void Linear::add_to(Ctx& c, Tensor<const __nv_bfloat16> x, const Gate& gate,
@@ -328,10 +305,10 @@ void Linear::add_to(Ctx& c, Tensor<const __nv_bfloat16> x, const Gate& gate,
   if (x.cols != in_features() || gate.h.cols != out_features() || gate.begin < 0 ||
       gate.begin > gate.h.rows || x.rows > gate.h.rows - gate.begin)
     throw std::invalid_argument("Linear::add_to(Gate): shape or range mismatch");
-  run_linear(*this, c,
-             {.x_in = x, .out_mode = detail::OutMode::add_gate, .gate_out = &gate,
-              .r0_base = gate.begin, .total_rows = x.rows},
-             hooks);
+  exec(*this, c,
+       {.x_in = x, .out_mode = detail::OutMode::add_gate, .gate_out = &gate,
+        .r0_base = gate.begin, .total_rows = x.rows},
+       hooks);
 }
 
 CodedTensor Linear::quantize(Ctx& c, Tensor<const __nv_bfloat16> x, linear::Input input) const {
@@ -377,23 +354,6 @@ void Linear::forward_coded(Ctx& c, const CodedTensor& x, Tensor<__nv_bfloat16> y
   if (c.is_measuring()) return;
   detail::finish_linear_out(*this, c, detail::OutMode::write_y, x.view(), x.plain, x.plain_kind,
                             br_ws, y, {}, nullptr, {}, false, nullptr, nullptr, 0, 0, 0, 0, x.rows);
-}
-
-void Linear::add_coded_to(Ctx& c, const CodedTensor& x, const Gate& gate) const {
-  if (x.cols != in_features() || gate.h.cols != out_features() || gate.begin < 0 ||
-      gate.begin > gate.h.rows || x.rows > gate.h.rows - gate.begin ||
-      x.format != format || x.path != path)
-    throw std::invalid_argument("Linear::add_coded_to: shape, range, or format mismatch");
-  if (x.rows <= 0) return;
-  const bool fuse_gate = linear::is_quantized(format) && gate.is_ranged();
-  auto tmp = c.scope();
-  auto y_tmp = fuse_gate ? Tensor<__nv_bfloat16>{} : c.alloc<__nv_bfloat16>(x.rows, out_features());
-  auto br_ws = has_branch() ? c.alloc_ws(lora::branch_scratch_bytes(branch, x.rows, x.cols, x.plain_kind, fuse_gate))
-                            : Workspace{};
-  if (c.is_measuring()) return;
-  detail::finish_linear_out(*this, c, detail::OutMode::add_gate, x.view(), x.plain, x.plain_kind,
-                            br_ws, {}, {}, &gate, y_tmp, fuse_gate, nullptr, nullptr, 0, 0, 0,
-                            gate.begin, x.rows);
 }
 
 }

@@ -481,8 +481,12 @@ void test_flash_and_cuda_graph(Rng& rng, cudaStream_t stream) {
 
 void test_core_raii_and_ring_lease(cudaStream_t stream) {
   auto s = gpu::Stream::create(true, true);
+  auto s_hi = gpu::Stream::create(true, true, true);
   auto e = gpu::Event::create();
-  require(bool(s) && bool(e), "gpu::Stream and gpu::Event create");
+  require(bool(s) && bool(s_hi) && bool(e), "gpu::Stream and gpu::Event create");
+  e.record(s_hi);
+  e.sync();
+  require(e.query(), "gpu::Event::query after sync");
   e.record(s);
   e.wait_on(stream);
 
@@ -517,8 +521,7 @@ void test_core_raii_and_ring_lease(cudaStream_t stream) {
 }
 
 int main() {
-  return check::run("nn_primitives", [] {
-    test_gpu::require_cuda();
+  return test_gpu::run("nn_primitives", [] {
     Rng rng{20261203};
     auto stream = gpu::Stream::create(true, true);
     test_tensor_and_scope();

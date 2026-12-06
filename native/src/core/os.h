@@ -38,11 +38,12 @@ class MappedFile {
   std::size_t size() const noexcept { return size_; }
   bool empty() const noexcept { return size_ == 0; }
   const std::filesystem::path& path() const noexcept { return path_; }
-  void advise_sequential() const noexcept;
   void advise_dontneed(std::size_t offset = 0, std::size_t bytes = 0) const noexcept;
   std::optional<std::size_t> offset_of(const void* ptr, std::size_t bytes) const noexcept;
   bool is_cached(std::size_t offset_bytes, std::size_t bytes) const noexcept;
+  static bool prefers_file_backed_tail() noexcept;
   bool prefers_cached_read() const noexcept;
+  bool prefers_cached_read_cold() const noexcept;
   std::size_t direct_align_bytes() const noexcept;
   void read_direct(std::size_t aligned_offset_bytes, void* aligned_dst, std::size_t aligned_bytes) const;
   void read_cached(std::size_t offset_bytes, void* dst, std::size_t bytes) const;
@@ -57,8 +58,6 @@ class MappedFile {
 #ifdef _WIN32
   void* file_handle_ = nullptr;
   void* map_handle_ = nullptr;
-#else
-  int fd_ = -1;
 #endif
   std::unique_ptr<DirectState> direct_;
 };
@@ -100,7 +99,6 @@ std::size_t page_size_bytes() noexcept;
 HostMemInfo host_mem_info() noexcept;
 std::size_t host_mem_available_bytes() noexcept;
 std::size_t host_mem_total_bytes() noexcept;
-std::size_t host_commit_available_bytes() noexcept;
 std::size_t host_pin_limit_bytes() noexcept;
 std::size_t host_pin_headroom_bytes() noexcept;
 void trim_working_set(std::size_t min_reclaimable_bytes = 0) noexcept;
@@ -113,7 +111,6 @@ void* load_library(const char* name) noexcept;
 void* load_symbol(void* lib, const char* name) noexcept;
 
 bool is_tty(int fd) noexcept;
-int terminal_cols(int fd) noexcept;
 std::filesystem::path executable_dir();
 std::filesystem::path home_dir();
 std::string env_var(const char* name);
@@ -148,30 +145,5 @@ struct HostCopy {
   void* dst_host = nullptr;
   ByteSource src;
 };
-
-}
-
-namespace h3::env {
-
-inline std::string str(const char* name) { return os::env_var(name); }
-
-inline std::optional<int> integer(const char* name) {
-  const std::string v = os::env_var(name);
-  return v.empty() ? std::nullopt : std::optional<int>(std::atoi(v.c_str()));
-}
-
-inline std::optional<float> floating(const char* name) {
-  const std::string v = os::env_var(name);
-  return v.empty() ? std::nullopt : std::optional<float>(std::strtof(v.c_str(), nullptr));
-}
-
-inline int integer_or(const char* name, int fallback) { return integer(name).value_or(fallback); }
-inline float floating_or(const char* name, float fallback) { return floating(name).value_or(fallback); }
-
-inline std::optional<bool> flag(const char* name) {
-  const std::string v = os::env_var(name);
-  if (v.empty()) return std::nullopt;
-  return std::atoi(v.c_str()) != 0;
-}
 
 }

@@ -25,6 +25,12 @@ T choose(const char* key, const std::optional<T>& override_, T fallback, const F
                                  cc_label(facts.cc) + "); use --quant dit=w4a8 for INT4 checkpoints or --quant dit=int8");
       }
     }
+    if constexpr (std::is_same_v<T, attn::Path>) {
+      if (*override_ == attn::Path::mma_fp4) {
+        throw std::runtime_error(std::string(key) + "=fp4 requires Blackwell (sm_120 RTX 5090 / RTX PRO 6000 or sm_121 DGX Spark; detected " +
+                                 cc_label(facts.cc) + "); use --quant attn=fp8 or --quant attn=int8");
+      }
+    }
     throw std::runtime_error(std::string(key) + "=" + std::string(label(*override_)) + " is not supported on compute capability " +
                              cc_label(facts.cc));
   }
@@ -39,18 +45,23 @@ std::string name(const Precision& p) {
 }
 
 Facts read(int device) {
-  cudaDeviceProp props;
+  cudaDeviceProp props{};
   CUDA_CHECK(cudaGetDeviceProperties(&props, device));
   Facts facts;
   facts.cc = props.major * 10 + props.minor;
   facts.sms = props.multiProcessorCount;
-  facts.l2 = props.l2CacheSize;
+  facts.l2 = props.l2CacheSize > 0 ? std::size_t(props.l2CacheSize) : 0;
   facts.smem_per_sm = props.sharedMemPerMultiprocessor;
   facts.smem = props.sharedMemPerBlockOptin;
   facts.vram = props.totalGlobalMem;
   facts.has_fp8 = facts.cc >= 89;
   facts.has_fp4 = facts.cc == 120 || facts.cc == 121;
   return facts;
+}
+
+// Discrete GDDR/HBM reports half data rate; integrated sm_121 (GB10) reports full LPDDR5X rate.
+double dram_peak_gbps(int mem_clock_khz, int bus_bits, bool is_integrated) noexcept {
+  return (is_integrated ? 1.0 : 2.0) * double(mem_clock_khz) * 1e3 * (double(bus_bits) / 8.0) / 1e9;
 }
 
 attn::Device device(const Facts& facts) { return {.sms = facts.sms, .smem_per_sm = facts.smem_per_sm, .l2 = facts.l2}; }
@@ -85,6 +96,10 @@ bool supported(linear::Format format, linear::Path path, const Facts& facts) {
     return (path == linear::Path::base || path == linear::Path::w4a8) && facts.has_fp4;
   return !(format == linear::Format::int4 && path == linear::Path::base && facts.cc >= 90);
 }
-bool supported(attn::Path path, const Facts& facts) { return path != attn::Path::mma_fp8 || facts.has_fp8; }
+bool supported(attn::Path path, const Facts& facts) {
+  if (path == attn::Path::mma_fp8) return facts.has_fp8;
+  if (path == attn::Path::mma_fp4) return facts.has_fp4;
+  return true;
+}
 
 }

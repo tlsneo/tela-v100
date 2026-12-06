@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -34,6 +35,7 @@ struct Load {
   Heap& heap;
   cudaStream_t stream;
   ::h3::PinnedUploader* uploader = nullptr;
+  std::shared_ptr<const Safetensors> checkpoint_owner{};
   std::string_view root = detail::root;
   const std::filesystem::path* overlay_path = nullptr;
   const Safetensors* overlay = nullptr;
@@ -51,9 +53,10 @@ struct Load {
   std::size_t block_base_offset = 0;
   std::size_t block_stage_bytes = 0;
 
-  void* alloc(std::size_t bytes, std::size_t align = 256) const {
+  void* alloc(std::size_t bytes, std::size_t align = 256, std::shared_ptr<const os::MappedFile> mapping = {},
+              std::size_t file_offset = 0) const {
     if (!block_stage && !block_host_direct) return heap.alloc(bytes, align);
-    void* va = heap.alloc_unmapped(bytes, align);
+    void* va = heap.alloc_unmapped(bytes, align, std::move(mapping), file_offset);
     const std::size_t intra = reinterpret_cast<std::uintptr_t>(va) - (heap.base_address() + block_base_offset);
     if (intra + bytes > block_stage_bytes)
       throw std::runtime_error("model::load: unmapped block exceeds single-block staging buffer");
@@ -119,8 +122,19 @@ const T* upload(const Load& l, const std::string& name, const std::vector<std::i
 const float* upload_adaln_bias(const Load& l, const std::string& name, std::int64_t count);
 linear::Weight wrap_weight(void* memory, linear::Format format, int rows, int cols);
 linear::Format check_linear(const Load& l, const lora::Linear& linear);
+linear::Weight load_linear(const Load& l, const lora::Linear& linear, linear::Format target);
 void check_counts(const Load& l);
 void load_folded_fp32(const Load& l, const lora::Linear& linear);
+
+enum class Bf16Source : std::uint8_t { raw_host, host_buf, dev_stage };
+struct Bf16Materialized {
+  Bf16Source kind = Bf16Source::raw_host;
+  ByteSource raw{};
+  const void* dev_codes = nullptr;
+  std::size_t bytes = 0;
+};
+Bf16Materialized materialize_bf16_linear(const Load& l, const lora::Linear& lin, void* d_out,
+                                         __nv_bfloat16* host_dst, std::vector<__nv_bfloat16>& host_tmp);
 std::size_t block_header_bytes();
 void load_block_header(const Load& l, int i, Block& block);
 void finish_block(Model& model, Load& l, int i, std::byte* stage_buf);
@@ -220,7 +234,6 @@ struct ExportPrefix {
   std::size_t max_stage_bytes = 0;
   std::size_t max_factor_bytes = 0;
   std::size_t max_ref_bf16_bytes = 0;
-  bool needs_ref_gpu() const { return max_ref_bf16_bytes > 0; }
 };
 
 ExportPrefix prepare_export_prefix(const Load& l, const std::vector<lora::Linear>& linears, bool inspect_blocks);
@@ -235,10 +248,24 @@ struct HessianSource {
 
   static HessianSource open(const std::filesystem::path& dir);
   std::vector<float> load_tri(std::string_view layer_prefix, int expected_dim) const;
-  bool has_audio() const { return !audio_entries.empty(); }
 };
 
-bool is_image_checkpoint(const Safetensors& file, const Load& l);
+inline PddConfig detect_pdd_config(const Safetensors& file, const Load& l) {
+  const auto cfg_it = file.metadata().find("config");
+  const std::string_view cfg_json =
+      cfg_it != file.metadata().end() ? std::string_view(cfg_it->second) : std::string_view{};
+  std::int64_t vh_rows = 0;
+  if (has_tensor(l, "final_layer.video_out.weight")) {
+    const ResolvedTensor vh_res = resolve_tensor(l, "final_layer.video_out.weight", false);
+    const TensorView& vh_v = vh_res.file->at(vh_res.name);
+    if (vh_v.shape.size() == 2) vh_rows = vh_v.shape[0];
+  }
+  return parse_pdd_config(cfg_json, vh_rows);
+}
+
+inline bool is_image_checkpoint(const Safetensors& file, const Load& l) {
+  return !has_tensor(l, "audio_patch_proj.weight") && detect_pdd_config(file, l).steps > 1;
+}
 
 int load_quantized_blocks(quant::Format format, Model& model, Load& l, Heap& scratch,
                           const std::filesystem::path& checkpoint, bool self_contained, const W4A4LoadOptions& opts,

@@ -122,15 +122,13 @@ int main() {
     expect_rejected("encode-cache=maybe", "encode-cache");
     require(base.is_vae_encode_int8 && loaded.is_vae_encode_int8 && engine::CodecPaths{}.is_vae_encode_int8,
             "vae-video-enc defaults to int8");
-    require(!base.is_vae_decode_int4 && !loaded.is_vae_decode_int4 && !engine::CodecPaths{}.is_vae_decode_int4 &&
-                !base.is_vae_decode_tileshare && !engine::CodecPaths{}.is_vae_decode_tileshare,
+    require(base.vae_decode_precision == h3::vae::DecodePrecision::int8 &&
+                loaded.vae_decode_precision == h3::vae::DecodePrecision::int8 &&
+                engine::CodecPaths{}.vae_decode_precision == h3::vae::DecodePrecision::int8,
             "vae-video-dec defaults to seam-free int8");
-    require(!parse({"quant=vae-video-dec=int8:tile"}).is_vae_decode_int4 &&
-                parse({"quant=vae-video-dec=int8:tile"}).is_vae_decode_tileshare &&
-                parse({"quant=vae-video-dec=int4:tile"}).is_vae_decode_int4 &&
-                parse({"quant=vae-video-dec=int4:tile"}).is_vae_decode_tileshare &&
-                !parse({"quant=vae-video-dec=int8:tile", "quant=vae-video-dec=int8"}).is_vae_decode_tileshare,
-            "quant=vae-video-dec supports opt-in int8:tile and int4:tile");
+    expect_rejected("quant=vae-video-dec=int8:tile", "vae-video-dec");
+    expect_rejected("quant=vae-video-dec=int4:tile", "vae-video-dec");
+    expect_rejected("quant=vae-video-dec=bf16", "vae-video-dec");
 
     require(!parse({"quant=vae-video-enc=fp16"}).is_vae_encode_int8 &&
                 !parse({"quant=VAE-VIDEO-ENC=FP16"}).is_vae_encode_int8 &&
@@ -139,22 +137,31 @@ int main() {
     const engine::Options q = parse({"quant=dit=bf16", "quant=attn-dense=fp8", "quant=attn-sparse=int8",
                                      "quant=vae-video-enc=fp16", "quant=vae-video-dec=int8", "quant=text=int8"});
     require(q.overrides.weights == linear::Format::bf16 && q.overrides.dense == attn::Path::mma_fp8 &&
-                q.overrides.sparse == attn::Path::mma_int8 && !q.is_vae_encode_int8 && !q.is_vae_decode_int4 &&
-                q.video_vae_decode == engine::vae_int8_file,
+                q.overrides.sparse == attn::Path::mma_int8 && !q.is_vae_encode_int8 &&
+                q.vae_decode_precision == h3::vae::DecodePrecision::int8 &&
+                q.video_vae_decode == engine::k_vae_int8_file,
             "repeatable quant=<part>=<type> sets all targets");
     const engine::Options qa = parse({"quant=attn=fp8"});
     require(qa.overrides.dense == attn::Path::mma_fp8 && qa.overrides.sparse == attn::Path::mma_fp8,
             "quant=attn=fp8 sets both dense and sparse");
+    const engine::Options qaf4 = parse({"quant=attn=fp4"});
+    require(qaf4.overrides.dense == attn::Path::mma_fp4 && qaf4.overrides.sparse == attn::Path::mma_fp4,
+            "quant=attn=fp4 sets both dense and sparse");
+    require(parse({"quant=attn-dense=fp4"}).overrides.dense == attn::Path::mma_fp4 &&
+                parse({"quant=attn-sparse=fp4"}).overrides.sparse == attn::Path::mma_fp4,
+            "quant=attn-dense=fp4 and quant=attn-sparse=fp4 parse cleanly");
     const engine::Options qai = parse({"quant=attn=int8"});
     require(qai.overrides.dense == attn::Path::mma_int8 && qai.overrides.sparse == attn::Path::mma_int8,
             "quant=attn=int8 sets both dense and sparse");
     require(parse({"quant=attn-sparse=fp8", "quant=vae-video-dec=int4"}).overrides.sparse == attn::Path::mma_fp8 &&
-                parse({"quant=vae-video-dec=int4"}).is_vae_decode_int4 &&
-                !parse({"quant=vae-video-dec=int8"}).is_vae_decode_int4,
-            "quant=attn-sparse=fp8 and quant=vae-video-dec=int4|int8 parse cleanly");
+                parse({"quant=vae-video-dec=int4"}).vae_decode_precision == h3::vae::DecodePrecision::int4 &&
+                parse({"quant=vae-video-dec=int8:bf16"}).vae_decode_precision == h3::vae::DecodePrecision::int8_bf16 &&
+                parse({"quant=VAE-VIDEO-DEC=INT8:BF16"}).vae_decode_precision == h3::vae::DecodePrecision::int8_bf16 &&
+                parse({"quant=vae-video-dec=int8"}).vae_decode_precision == h3::vae::DecodePrecision::int8,
+            "quant=attn-sparse=fp8 and quant=vae-video-dec=int8|int8:bf16|int4 parse cleanly");
     const engine::Options q2 = parse({"quant=DIT=INT8", "quant=ATTN-DENSE=INT8", "quant=VAE-VIDEO-DEC=INT8"}, q);
     require(q2.overrides.weights == linear::Format::int8 && q2.overrides.dense == attn::Path::mma_int8 &&
-                q2.video_vae_decode == engine::vae_int8_file && !q2.is_vae_encode_int8,
+                q2.video_vae_decode == engine::k_vae_int8_file && !q2.is_vae_encode_int8,
             "incremental quant updates (h3_set path) and case-insensitivity");
     require(parse({"quant=attn-dense=f16"}).overrides.dense == attn::Path::mma_int8_f16, "quant=attn-dense=f16");
     require(parse({"quant=dit=w4a4"}).overrides.weights == linear::Format::int4 &&
@@ -167,8 +174,8 @@ int main() {
                                   "quant=foo=int8", "quant=dit=int4", "quant=dit=fp4", "quant=dit=fp4a8", "quant=dit=nvfp4-a8",
                                   "quant=dense=fp8", "quant=sparse=fp8", "quant=vae-enc=fp16", "quant=vae-dec=int8",
                                   "quant=audio=fp32", "quant=attn=f16", "quant=vae-video-enc=fp4", "quant=vae-video-dec=fp4",
-                                  "quant=vae-video-dec=fp16", "quant=dit=fp8", "quant=attn-dense=fp4",
-                                  "quant=attn-dense=bf16", "quant=attn-sparse=f16", "quant=text=fp16"}) {
+                                  "quant=vae-video-dec=fp16", "quant=dit=fp8", "quant=attn-dense=bf16",
+                                  "quant=attn-sparse=f16", "quant=text=fp16"}) {
       expect_rejected(bad_quant, "quant");
     }
     require(preset_error("quant=vae-video-enc=fp16\nquant=attn-dense=int8\n").empty(), "quant works in preset files");
@@ -178,7 +185,8 @@ int main() {
       const engine::Options qp = parse({"preset=" + qfile});
       fs::remove(qfile);
       require(!qp.is_vae_encode_int8 && qp.overrides.dense == attn::Path::mma_int8 &&
-                  !qp.is_vae_decode_int4 && qp.video_vae_decode == engine::vae_int8_file,
+                  qp.vae_decode_precision == h3::vae::DecodePrecision::int8 &&
+                  qp.video_vae_decode == engine::k_vae_int8_file,
               "quant lines in preset file apply cleanly");
     }
     require(parse({"step_cache=off"}).attention.step_cache == plan::StepCache::off &&
@@ -606,24 +614,11 @@ int main() {
       }
 
       {
-        struct EnvGuard {
-          const char* name;
-          std::string prev;
-          bool had;
-          explicit EnvGuard(const char* n) : name(n), prev(h3::os::env_var(n)), had(!prev.empty()) {}
-          ~EnvGuard() {
-            if (had) h3::os::set_env(name, prev.c_str());
-            else h3::os::unset_env(name);
-          }
-        };
         const fs::path fake_home = scratch / "fake_home";
         fs::create_directories(fake_home);
-        EnvGuard g_home("HOME"), g_up("USERPROFILE"), g_tm("TELA_MODELS"), g_tc("TELA_CACHE"),
-                 g_tv("TELA_VRAM_BUDGET"), g_tp("TELA_PRELOAD_CODECS");
-        h3::os::set_env("HOME", fake_home.string().c_str());
-        h3::os::set_env("USERPROFILE", fake_home.string().c_str());
-        for (const char* k : {"TELA_MODELS", "TELA_CACHE", "TELA_VRAM_BUDGET", "TELA_PRELOAD_CODECS"})
-          h3::os::unset_env(k);
+        check::EnvGuard g_home("HOME", fake_home.string()), g_up("USERPROFILE", fake_home.string()),
+                               g_tm("TELA_MODELS"), g_tc("TELA_CACHE"), g_tv("TELA_VRAM_BUDGET"),
+                               g_tp("TELA_PRELOAD_CODECS");
 
         require(h3::parse::resolve_models_dir().empty(), "empty models dir when none exist");
         const std::string miss_doc = cli::format_doctor_text(cli::DoctorReport{}, false);
@@ -709,6 +704,46 @@ int main() {
                    {"render", "--first-frame", sheet_bmp.string(), "--ref", sheet2_bmp.string(), "--prompt", "hi",
                     "-o", (scratch / "out.mp4").string()},
                    {"cannot be combined"});
+
+        const engine::Options def_opts;
+        require(def_opts.pack.keyframe_until == 0.f && !def_opts.pack.is_remake && def_opts.pack.pins.empty(),
+                "default keyframe_until is 0.f (FL2VA never drops keyframes)");
+
+        const engine::Options preset_only = parse({"preset=viggle-remake"});
+        require(preset_only.pack.is_remake && preset_only.pack.sampler == h3::model::Sampler::euler &&
+                    preset_only.cfg_scale == 1.0f && preset_only.pack.knots.size() == 7 &&
+                    preset_only.pack.audio_mode == engine::AudioMode::forced &&
+                    std::abs(preset_only.pack.megapixels - 0.38) < 1e-6 &&
+                    preset_only.pack.keyframe_until == 0.9f &&
+                    preset_only.attention.variant == h3::plan::Variant::spark &&
+                    preset_only.loras.empty() && preset_only.checkpoint.empty(),
+                "--preset viggle-remake resolves by name and sets all remake fields");
+
+        const engine::Options preset_ckpt = parse({"preset=viggle-remake", "checkpoint=viggle_remake_swap.safetensors"});
+        require(preset_ckpt.pack.knots == preset_only.pack.knots &&
+                    preset_ckpt.checkpoint == "viggle_remake_swap.safetensors",
+                "--preset viggle-remake --checkpoint preserves preset knots");
+
+        const engine::Options rm = parse({"remake=on", "pins=0, 45", "keyframe-until=0.85"});
+        require(rm.pack.is_remake && (rm.pack.pins == std::vector<int>{0, 45}) && rm.pack.keyframe_until == 0.85f,
+                "remake, pins, and keyframe-until parse");
+        const engine::Options rm_clr = parse({"remake=off", "pins=none", "keyframe_until=0.0"}, rm);
+        require(!rm_clr.pack.is_remake && rm_clr.pack.pins.empty() && rm_clr.pack.keyframe_until == 0.f,
+                "remake/pins clearing and underscore alias");
+        require(parse({"pins="}, rm).pack.pins.empty() &&
+                    (parse({"pins=12 184"}).pack.pins == std::vector<int>{12, 184}) &&
+                    !parse({"pins=0"}).pack.is_remake,
+                "empty/space pins parse and --pins does not silently toggle remake");
+        expect_rejected("remake=maybe", "remake");
+        expect_rejected("pins=-1", "pins");
+        expect_rejected("pins=abc", "pins");
+        expect_rejected("keyframe-until=-0.1", "keyframe-until");
+        expect_rejected("keyframe-until=1.5", "keyframe-until");
+        require(hlp_kf.output.find("--remake") != std::string::npos &&
+                    hlp_kf.output.find("--pins") != std::string::npos &&
+                    hlp_kf.output.find("--keyframe-until") != std::string::npos &&
+                    hlp_kf.output.find("--short-edge") == std::string::npos,
+                "--help lists remake/pins/keyframe-until without short-edge");
       }
       cleanup();
     } catch (...) {

@@ -30,7 +30,6 @@ struct GraphKey {
   int range_count = 0;
   int cfg_branch = 0;
   bool has_lagged = false;
-  bool is_dense = true;
   linear::Format weights = linear::Format::int8;
   linear::Path linear = linear::Path::base;
   attn::Path dense = attn::Path::mma_int8;
@@ -51,6 +50,7 @@ struct GraphKey {
   std::uintptr_t plan_state_ptr = 0;
   std::uintptr_t step_curve_ptr = 0;
   std::uintptr_t step_ranges_ptr = 0;
+  std::uintptr_t step_row_mod_ptr = 0;
   std::uintptr_t qkv_stats_ptr = 0;
   std::uintptr_t qkv_v_peak_next_ptr = 0;
   std::uint64_t weights_hash = 0;
